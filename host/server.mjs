@@ -1,0 +1,180 @@
+#!/usr/bin/env node
+/**
+ * The public host for `standalone/drive`.
+ *
+ * It does three things and deliberately nothing else:
+ *
+ * 1. serves the built page (with a SPA fallback and honest MIME types),
+ * 2. answers `/config.js`, which is where the page learns what its host has,
+ * 3. proxies ONE third-party read that a plain page cannot make itself: a
+ *    brand logo from Google's favicon service, which refuses a browser's
+ *    cross-origin `fetch` (measured 2026-12-06: the first roam from a browser
+ *    logged `…/s2/favicons… blocked by CORS policy`). Never an open proxy —
+ *    the URL is reduced to a host and a path that are compared, not trusted.
+ *
+ * What it does NOT do, on purpose:
+ *
+ * - No AZ 511 traffic. The feed needs a developer key, and the page reads the
+ *   SHELL's shaped rows (cameras and weather stations joined by `source_id`,
+ *   events with the shell's own closure verdict). A host that wants traffic
+ *   sets `DRIVE_TRAFFIC_API` to a base implementing the four routes below and
+ *   the page picks it up; without one the drive says the feed is not
+ *   configured, which is true.
+ * - No room. The multiplayer room is the desktop shell's (`multiplayer.rs`),
+ *   it owns the physics, and it refuses every peer that is not on the local
+ *   network — so a public room is a different service, not this file.
+ *
+ *   GET  {DRIVE_TRAFFIC_API}/status  → {configured, source, note}
+ *   GET  {DRIVE_TRAFFIC_API}/events  → Az511TrafficEvent[]
+ *   GET  {DRIVE_TRAFFIC_API}/signs   → Az511MessageSign[]
+ *   GET  {DRIVE_TRAFFIC_API}/alerts  → Az511Alert[]
+ *
+ * Usage:  node server.mjs   (PORT=8090 HOST=0.0.0.0 node server.mjs)
+ */
+import { createReadStream, existsSync, statSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { extname, join, normalize, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = fileURLToPath(new URL('.', import.meta.url));
+const DIST = resolve(process.env.DRIVE_DIST ?? join(HERE, '..', 'drive', 'dist', 'drive', 'browser'));
+const PORT = Number(process.env.PORT ?? 8090);
+const HOST = process.env.HOST ?? '127.0.0.1';
+const TRAFFIC_API = (process.env.DRIVE_TRAFFIC_API ?? '').trim();
+const ROOM = (process.env.DRIVE_ROOM_URL ?? '').trim();
+
+const MIME = new Map(Object.entries({
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.wasm': 'application/wasm',
+  '.map': 'application/json; charset=utf-8',
+  '.pbf': 'application/x-protobuf',
+}));
+
+/** The logo service, and only it: a host and a path, both compared literally. */
+const LOGO_HOST = 'www.google.com';
+const LOGO_PATH = '/s2/favicons';
+
+const send = (res, status, type, body) => {
+  res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store' });
+  res.end(body);
+};
+
+const configScript = () => {
+  const globals = {
+    __THEDOREY_DRIVE_ASSETS__: '/api',
+    __THEDOREY_DRIVE_API__: TRAFFIC_API,
+    __THEDOREY_DRIVE_ROOM__: ROOM,
+  };
+  const lines = Object.entries(globals).map(
+    ([name, value]) => `window.${name} = ${JSON.stringify(value)};`,
+  );
+  return `${lines.join('\n')}\n`;
+};
+
+async function proxyLogo(request, response) {
+  const raw = new URL(request.url ?? '/', `http://${request.headers.host ?? HOST}`).searchParams.get('url');
+  if (!raw) {
+    return send(response, 400, 'text/plain; charset=utf-8', 'no url');
+  }
+  let target;
+  try {
+    target = new URL(raw);
+  } catch {
+    return send(response, 400, 'text/plain; charset=utf-8', 'not a url');
+  }
+  // Exactly this service: a proxy anyone can point anywhere is a different
+  // program, and this one exists for brand favicons only.
+  if (target.protocol !== 'https:' || target.hostname !== LOGO_HOST || target.pathname !== LOGO_PATH) {
+    return send(response, 403, 'text/plain; charset=utf-8', 'only the favicon service is proxied');
+  }
+  try {
+    const upstream = await fetch(target, {
+      headers: { accept: 'image/*', 'user-agent': 'TheDoreyDrive/0.1 (+standalone host)' },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!upstream.ok) {
+      return send(response, 404, 'text/plain; charset=utf-8', `favicon service answered ${upstream.status}`);
+    }
+    const body = Buffer.from(await upstream.arrayBuffer());
+    response.writeHead(200, {
+      'content-type': upstream.headers.get('content-type') ?? 'image/png',
+      'content-length': String(body.length),
+      'cache-control': 'public, max-age=86400',
+    });
+    response.end(body);
+  } catch (error) {
+    send(response, 502, 'text/plain; charset=utf-8', `could not read the favicon: ${String(error)}`);
+  }
+}
+
+function serveStatic(pathname, response) {
+  const wanted = pathname === '/' ? '/index.html' : pathname;
+  const file = normalize(join(DIST, wanted));
+  // Never outside the build: a `..` that escapes is not a page.
+  if (!file.startsWith(DIST + sep) && file !== DIST) {
+    return false;
+  }
+  if (!existsSync(file) || !statSync(file).isFile()) {
+    return false;
+  }
+  response.writeHead(200, {
+    'content-type': MIME.get(extname(file).toLowerCase()) ?? 'application/octet-stream',
+    // A hashed bundle may be cached for ever; everything else is checked.
+    'cache-control': /[.-][a-z0-9]{8,}\./i.test(file) ? 'public, max-age=31536000, immutable' : 'no-cache',
+  });
+  createReadStream(file).pipe(response);
+  return true;
+}
+
+const server = createServer(async (request, response) => {
+  const url = new URL(request.url ?? '/', `http://${request.headers.host ?? HOST}`);
+  const pathname = decodeURIComponent(url.pathname);
+
+  if (pathname === '/config.js') {
+    return send(response, 200, 'text/javascript; charset=utf-8', configScript());
+  }
+  if (pathname === '/health') {
+    return send(response, 200, 'application/json; charset=utf-8', JSON.stringify({
+      ok: existsSync(join(DIST, 'index.html')),
+      dist: DIST,
+      traffic: Boolean(TRAFFIC_API),
+      room: Boolean(ROOM),
+    }));
+  }
+  if (pathname === '/api/logo') {
+    return proxyLogo(request, response);
+  }
+  if (serveStatic(pathname, response)) {
+    return;
+  }
+  // A page route (`/drive`, a shareable corner) has no file of its own, and the
+  // app routes nowhere — every path is the same page.
+  if (request.method === 'GET' && !pathname.includes('.')) {
+    if (serveStatic('/index.html', response)) {
+      return;
+    }
+  }
+  send(response, 404, 'text/plain; charset=utf-8', 'not found');
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`drive host on http://${HOST}:${PORT}`);
+  console.log(`  dist:    ${DIST}${existsSync(join(DIST, 'index.html')) ? '' : '  (NOT BUILT — npm run build in drive/)'}`);
+  console.log(`  traffic: ${TRAFFIC_API ? `proxied from ${TRAFFIC_API}` : 'not configured (the page says so)'}`);
+  console.log(`  room:    ${ROOM || 'none'}`);
+  console.log(`  logos:   /api/logo → ${LOGO_HOST}${LOGO_PATH}`);
+});

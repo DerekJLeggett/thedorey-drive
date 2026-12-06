@@ -1,0 +1,7 @@
+# Dependencies and build output. `drive/src/app` and `drive/src/styles*` are
+# VENDORED sources (`node sync.mjs`) and are committed on purpose: the point of
+# this project is that it builds without TheDorey's checkout beside it.
+node_modules/
+drive/dist/
+drive/.angular/
+*.log

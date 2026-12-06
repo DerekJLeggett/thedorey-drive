@@ -1,0 +1,968 @@
+<section
+  class="drive-page"
+  [class.drive-page--immersive]="sequence().length > 1"
+  aria-labelledby="drive-heading"
+>
+  <header class="drive-head">
+    <div>
+      <h1 id="drive-heading">Terrain drive</h1>
+      <p class="drive-sub">
+        Drive a real road through OpenStreetMap buildings and AWS elevation
+        tiles. Choose a point, load a route, then steer with the arrows.
+      </p>
+    </div>
+  </header>
+
+  <!--
+    The Overture panel, drawn once and rendered in two places: in the Where
+    panel while the page is stopped, and in a dialog over the stage while a
+    street is being driven. ONE template keeps the ids unique (a second copy
+    would make `#drive-overture-url` ambiguous for a person and for a spec),
+    and the drive's setup panel is hidden while it runs.
+  -->
+  <ng-template #overturePanel>
+    <!-- Open when it is the DIALOG (the chip was pressed to change the
+         address), collapsed in Setup where it is one panel among several. -->
+    <details class="drive-saved" id="drive-overture" [open]="overtureOpen()">
+      <summary>
+        @if (overtureUrl()) {
+          Overture buildings are drawing — this street uses the newer footprints
+        } @else {
+          Draw buildings from an Overture PMTiles file
+        }
+      </summary>
+      <p class="drive-hint">
+        The street is OpenStreetMap's; its buildings can come from an Overture
+        extract instead. Same road, newer footprints — and the basemap's own
+        walls are hidden, so no building is drawn twice. The file has to be a
+        PMTiles extract served over http(s).
+      </p>
+      <label class="drive-field">
+        PMTiles address
+        <input
+          id="drive-overture-url"
+          type="url"
+          [value]="overtureText()"
+          (input)="onOvertureInput($event)"
+          placeholder="https://example.org/buildings.pmtiles"
+          autocomplete="off"
+        />
+      </label>
+      <div class="drive-row">
+        <button
+          type="button"
+          class="drive-btn drive-btn--go"
+          id="drive-overture-apply"
+          (click)="applyOvertureInput()"
+          title="Draw this street's buildings from that PMTiles file"
+        >
+          Draw these buildings
+        </button>
+        @if (overtureUrl()) {
+          <button
+            type="button"
+            class="drive-btn drive-btn--quiet"
+            id="drive-overture-clear"
+            (click)="clearOverture()"
+            title="Go back to the basemap's own OpenStreetMap extrusions"
+          >
+            Turn Overture off
+          </button>
+        }
+      </div>
+      @if (overtureNote(); as note) {
+        <p class="drive-hint" id="drive-overture-note" role="status">{{ note }}</p>
+      }
+    </details>
+  </ng-template>
+
+  @if (!shell) {
+    <p class="shellless-note">
+      Terrain drives use the recording box's own route and map reads, so this
+      page needs that shell. Open it on the box or its LAN gateway.
+    </p>
+  }
+
+  @if (shell) {
+    @if (message(); as note) {
+      <p class="drive-message" role="alert">{{ note }}</p>
+    }
+
+    <section class="drive-panel" aria-labelledby="drive-where-heading">
+      <h2 id="drive-where-heading">Where</h2>
+      <div class="drive-presets">
+        @for (place of presets; track place.name) {
+          <button type="button" class="drive-chip" [disabled]="roamBusy()" (click)="applyPreset(place)">
+            {{ place.name }}
+          </button>
+        }
+      </div>
+      <div class="drive-row">
+        <label class="drive-field">
+          <span>Latitude</span>
+          <input
+            type="text"
+            inputmode="decimal"
+            id="drive-lat"
+            [value]="latText()"
+            (input)="onLatInput($event)"
+          />
+        </label>
+        <label class="drive-field">
+          <span>Longitude</span>
+          <input
+            type="text"
+            inputmode="decimal"
+            id="drive-lon"
+            [value]="lonText()"
+            (input)="onLonInput($event)"
+          />
+        </label>
+        <button type="button" class="drive-btn" [disabled]="roamBusy()" (click)="useMyLocation()">
+          📍 My location
+        </button>
+        <button
+          type="button"
+          class="drive-btn drive-btn--go"
+          id="drive-roam"
+          [disabled]="!canRoam()"
+          (click)="roamHere()"
+          title="Drive the nearest OpenStreetMap road with 3D buildings and AWS terrain"
+        >
+          {{ roamBusy() ? 'Building route…' : '🧭 Drive here' }}
+        </button>
+        @if (storedHere()) {
+          <button
+            type="button"
+            class="drive-btn drive-btn--quiet"
+            id="drive-road-reread"
+            [disabled]="roamBusy()"
+            (click)="readRoadAgain()"
+            title="Ask OpenStreetMap for this corner again, instead of reusing the street this box stored"
+          >
+            ↻ Read this street again
+          </button>
+        }
+      </div>
+      <p class="drive-hint">{{ place() }} · nearest road within 400 m</p>
+
+      @if (sequence().length <= 1) {
+        <ng-container *ngTemplateOutlet="overturePanel"></ng-container>
+      }
+
+      @if (savedRoadList().length) {
+        <details class="drive-saved" id="drive-saved">
+          <summary>
+            Saved streets ({{ savedRoadList().length }}) — reused until they age,
+            and they still drive when the map service is down
+          </summary>
+          <ul class="drive-saved__list">
+            @for (row of savedRoadList(); track row.key; let index = $index) {
+              <li class="drive-saved__row">
+                <span class="drive-saved__name">{{ savedName(row) }}</span>
+                <span class="drive-saved__meta">
+                  {{ savedCorner(row) }} · read {{ savedWhen(row) }}
+                </span>
+                <button
+                  type="button"
+                  class="drive-btn drive-btn--quiet drive-saved__forget"
+                  [id]="'drive-saved-forget-' + index"
+                  [attr.data-key]="row.key"
+                  (click)="forgetRoad(row.key)"
+                  [title]="'Forget the street saved for ' + savedCorner(row)"
+                >
+                  ✕ Forget
+                </button>
+              </li>
+            }
+          </ul>
+          @if (savedRoadList().length > 1) {
+            <button
+              type="button"
+              id="drive-saved-forget-all"
+              class="drive-btn drive-btn--quiet drive-saved__all"
+              (click)="forgetAllRoads()"
+              title="Forget every street saved here — the corners fall back to a straight line"
+            >
+              Forget all {{ savedRoadList().length }}
+            </button>
+          }
+        </details>
+      }
+    </section>
+
+    @if (alertList().length) {
+      <section class="drive-panel drive-panel--alerts" aria-labelledby="drive-alert-heading">
+        <h2 id="drive-alert-heading">AZ 511 notices in force ({{ alertList().length }})</h2>
+        <p class="drive-hint">
+          Regional, so they name counties rather than a point — nothing here is
+          drawn on the road.
+        </p>
+        <ul class="drive-alerts" id="drive-alert-list">
+          @for (row of alertList(); track row.id) {
+            <li class="drive-alert" [class.drive-alert--high]="row.high">
+              <span class="drive-alert__head">{{ row.headline }}</span>
+              <span class="drive-alert__meta">
+                @if (row.where) {
+                  {{ row.where }}
+                }
+                @if (row.where && row.until) {
+                  ·
+                }
+                @if (row.until) {
+                  {{ row.until }}
+                }
+              </span>
+            </li>
+          }
+        </ul>
+      </section>
+    }
+
+    <section class="drive-panel drive-panel--stage" aria-labelledby="drive-stage-heading">
+      <div class="drive-stage-head">
+        <h2 id="drive-stage-heading">3D terrain</h2>
+        @if (sequence().length) {
+          <span class="drive-progress">{{ progress() }}</span>
+        }
+        @if (sequence().length) {
+          <button
+            type="button"
+            class="drive-btn drive-btn--quiet"
+            id="drive-setup"
+            (click)="leaveDrive()"
+          >
+            ← Setup
+          </button>
+        }
+        @if (sequence().length && multiplayer.status() === 'off') {
+          <div class="drive-multiplayer-join">
+            <!-- The choice is made HERE, before joining: a room is one mode, so
+                 the room a person lands in is the one they asked for. -->
+            <div class="drive-join-mode" role="group" aria-label="Drive or fly">
+              <button
+                type="button"
+                id="drive-join-drive"
+                class="drive-btn drive-btn--quiet"
+                [attr.aria-pressed]="joinMode() === 'drive'"
+                (click)="onJoinMode('drive')"
+                title="Join on the road — a car, 120 mph top speed"
+              >
+                🚗 Driving
+              </button>
+              <button
+                type="button"
+                id="drive-join-fly"
+                class="drive-btn drive-btn--quiet"
+                [attr.aria-pressed]="joinMode() === 'fly'"
+                (click)="onJoinMode('fly')"
+                title="Join in the air — a plane, 180 mph, Up/Down to climb"
+              >
+                ✈ Flying
+              </button>
+            </div>
+            @if (roomPreviewText(); as preview) {
+              <!-- Who is ALREADY in the room, before this page joins: the one
+                   place a person can see the mode split a room has. -->
+              <p class="drive-room-preview" id="drive-room-preview" role="status">
+                {{ preview }}
+              </p>
+            }
+            <input
+              aria-label="Multiplayer display name"
+              maxlength="18"
+              [value]="playerName()"
+              (input)="onPlayerName($event)"
+              placeholder="Driver"
+            />
+            <button
+              type="button"
+              class="drive-btn drive-btn--go"
+              (click)="joinMultiplayer()"
+              [title]="
+                joinMode() === 'fly'
+                  ? 'The room shares a flying ceiling of ' + flyTopSpeedMph + ' mph, and Up/Down climbs'
+                  : 'The room shares one top speed of ' + roomTopSpeedMph + ' mph — the same ceiling a solo drive has'
+              "
+            >
+              {{ joinMode() === 'fly' ? '✈ Join flying' : '🚗 Join driving' }}
+            </button>
+          </div>
+        }
+        @if (multiplayer.status() !== 'off') {
+          <div class="drive-multiplayer-state" role="status">
+            <span>{{
+              multiplayer.status() === 'online'
+                ? 'Room connected · ' +
+                  (flying() ? 'flying' : 'driving') +
+                  ' · ' +
+                  (flying() ? flyTopSpeedMph : roomTopSpeedMph) +
+                  ' mph top speed'
+                : multiplayer.status()
+            }}</span>
+            @if (multiplayer.error(); as multiplayerWhy) {
+              <span>{{ multiplayerWhy }}</span>
+            }
+            <button type="button" class="drive-btn drive-btn--quiet" (click)="leaveMultiplayer()">
+              Leave room
+            </button>
+          </div>
+        }
+      </div>
+
+      <div
+        #modesRow
+        class="drive-modes"
+        role="group"
+        aria-label="What draws the street, and the hour"
+      >
+        <span class="drive-modes__label">OpenStreetMap + AWS terrain</span>
+        <button
+          type="button"
+          id="drive-imagery"
+          class="drive-chip"
+          [attr.aria-pressed]="imageryOn()"
+          [attr.data-imagery-visible]="imageryOn() && timeOfDay() === 'day'"
+          (click)="toggleImagery()"
+          [title]="imageryTitle()"
+        >🛰 Imagery</button>
+        @if (sequence().length) {
+          <button
+            type="button"
+            id="drive-look"
+            class="drive-chip"
+            [attr.aria-pressed]="lookActive()"
+            (click)="toggleFreeLook()"
+            title="Turn the camera on the car without moving it: drag the map (or Q/E and R/F) to the horizon, the ground and the whole circle"
+          >👁 Free look</button>
+          @if (lookActive()) {
+            <button
+              type="button"
+              id="drive-look-reset"
+              class="drive-chip"
+              (click)="resetLook()"
+              title="Aim back down the road without leaving free look"
+            >↺ Down the road</button>
+          }
+          <button
+            type="button"
+            id="drive-sound"
+            class="drive-chip"
+            [attr.aria-pressed]="soundOn()"
+            (click)="toggleSound()"
+            title="Engine and brake sound, synthesized in this page — no audio files, and off is remembered"
+          >{{ soundOn() ? '🔈 Sound on' : '🔇 Sound off' }}</button>
+          <!-- A drive hides the setup panel, and the Overture panel is how the
+               buildings are changed — so it opens over the street. -->
+          <button
+            type="button"
+            id="drive-overture-open"
+            class="drive-chip"
+            [attr.aria-pressed]="overtureOpen()"
+            (click)="toggleOverturePanel()"
+            title="Draw this street's buildings from an Overture PMTiles file, without leaving the drive"
+          >🏢 Buildings</button>
+        }
+        @if (modelsSkipped()) {
+          <button
+            type="button"
+            id="drive-models-on"
+            class="drive-chip"
+            (click)="enableVehicleModels()"
+            [title]="
+              'This browser reported ' +
+              (rendererLabel() ?? 'no WebGL renderer') +
+              ', so the cars are flat dots. Press to draw 3D models anyway — remembered for this box'
+            "
+          >🧊 Draw 3D cars</button>
+        }
+        <span class="drive-modes__label">Light</span>
+        <button
+          type="button"
+          class="drive-chip"
+          id="drive-time-auto"
+          [attr.aria-pressed]="autoConditions()"
+          (click)="setAutoConditions(!autoConditions())"
+          title="Follow this box's clock and its own weather: the sun, the sky and the lamps move with the hour, and an overcast reading flattens the sky"
+        >
+          🕓 Auto
+        </button>
+        @for (time of times; track time.key) {
+          <button
+            type="button"
+            class="drive-chip"
+            [id]="'drive-time-' + time.key"
+            [attr.aria-pressed]="timeOfDay() === time.key"
+            (click)="setTimeOfDay(time.key)"
+            [title]="'Drive at ' + time.key + ' — the sun, the sky, the lit windows and the lamps follow it'"
+          >
+            {{ time.label }}
+          </button>
+        }
+      </div>
+
+      <div class="drive-stage" #stage [attr.data-renderer]="rendererLabel()">
+        <div
+          #cityMap
+          class="drive-city"
+          [class.drive-city--look]="lookActive()"
+          (pointerdown)="onStageDown($event)"
+          (pointermove)="onLookMove($event)"
+          (pointerup)="onLookUp($event)"
+          (pointercancel)="onLookUp($event)"
+          role="img"
+          aria-label="A 3D terrain drive: OpenStreetMap buildings and AWS elevation tiles around the road"
+        ></div>
+
+        @if (weatherFilm(); as film) {
+          <!-- What the sky is dropping on the glass. Decorative, so it is
+               hidden from a reader and never a control: a drag turns the
+               camera underneath it. -->
+          <div
+            class="drive-weather"
+            [class.drive-weather--rain]="film === 'rain'"
+            [class.drive-weather--snow]="film === 'snow'"
+            aria-hidden="true"
+          ></div>
+        }
+
+        <!-- The road from above, turned so the car faces up: the next two
+             blocks, at a glance, over the windscreen view. The legend under it
+             names the kinds of place the dots are, read from the dots. -->
+        @if (overhead(); as overheadMap) {
+          <div class="drive-overhead">
+            <svg
+              class="drive-overhead__map"
+              id="drive-overhead"
+              [attr.viewBox]="'0 0 ' + overheadMap.size + ' ' + overheadMap.size"
+              role="img"
+              aria-label="Plan view of the road ahead, with the places tagged along it"
+            >
+              @if (overheadMap.path) {
+                <path
+                  [attr.d]="overheadMap.path"
+                  fill="none"
+                  stroke="#38bdf8"
+                  stroke-width="2.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-opacity="0.85"
+                />
+              }
+              @for (dot of overheadMap.dots; track $index) {
+                <circle [attr.cx]="dot.x" [attr.cy]="dot.y" r="2.4" [attr.fill]="dot.color" />
+              }
+              <circle
+                [attr.cx]="overheadMap.car.x"
+                [attr.cy]="overheadMap.car.y"
+                r="4"
+                fill="#ffffff"
+                stroke="#0ea5e9"
+                stroke-width="2"
+              />
+            </svg>
+            @if (overheadKinds().length) {
+              <ul class="drive-overhead__legend">
+                @for (entry of overheadKinds(); track entry.kind) {
+                  <li>
+                    <span
+                      class="drive-overhead__swatch"
+                      [style.background]="entry.color"
+                      aria-hidden="true"
+                    ></span>
+                    <span class="drive-overhead__label">{{ entry.label }}</span>
+                    @if (entry.count > 1) {
+                      <span class="drive-overhead__count">×{{ entry.count }}</span>
+                    }
+                  </li>
+                }
+              </ul>
+            }
+          </div>
+        }
+
+        <!-- The roam's own sentence, over the stage: an immersive drive hides
+             the setup panel, and that is the one line a driver needs. -->
+        @if (roamLabel(); as roamNote) {
+          <p class="drive-stage__note" id="drive-roam-note">{{ roamNote }}</p>
+        }
+
+        <!-- A hit is said on the screen, because the scoreboard's number is a
+             second glance away and a paint that lands is the moment. -->
+        @if (paintHit(); as hit) {
+          <p
+            class="drive-stage__note drive-stage__note--paint"
+            id="drive-paint-hit"
+            [class.drive-stage__note--tagged]="paintTone() === 'tagged'"
+            [class.drive-stage__note--hint]="paintTone() === 'hint'"
+            role="status"
+          >
+            {{ hit }}
+          </p>
+        }
+
+        @if (!sequence().length) {
+          <div class="drive-stage__empty">
+            <p>Choose a point above and press Roam here, or pick a route.</p>
+          </div>
+        }
+
+        @if (sequence().length) {
+          @if (multiplayer.players().length) {
+            <aside class="drive-scoreboard" aria-label="Free-for-all scoreboard">
+              <strong>Free for all · {{ multiplayer.players().length }} players</strong>
+              @for (player of multiplayer.players(); track player.id; let index = $index) {
+                <div
+                  [class.drive-scoreboard__self]="player.id === multiplayer.playerId()"
+                  [attr.data-health]="player.health"
+                >
+                  <span class="drive-scoreboard__name">
+                    {{ index + 1 }}.
+                    @if (player.id === paintLeader()) {
+                      <span class="drive-scoreboard__lead" title="Most points">👑</span>
+                    }
+                    @if (player.mode === 'fly') {
+                      <span class="drive-scoreboard__fly" title="Flying">✈</span>
+                    }
+                    {{ player.name }}
+                  </span>
+                  <span class="drive-scoreboard__stat">
+                    @if (player.mode === 'fly') {
+                      ✈ {{ flightHeight(player) }} · {{ player.score }} pts
+                    } @else {
+                      {{ player.score }} pts · lap {{ player.lap }}
+                    }
+                  </span>
+                  <!-- A bar, not a number: 100 hp minus 34 a hit is two more
+                       paints and a wreck, and that is the pace of the game. -->
+                  <span class="drive-scoreboard__health" [title]="player.health + ' hp of 100'">
+                    <span
+                      class="drive-scoreboard__health-fill"
+                      [style.width.%]="healthPercent(player)"
+                      [class.drive-scoreboard__health-fill--low]="player.health <= 33"
+                    ></span>
+                  </span>
+                </div>
+              }
+              @if (paintFeed().length) {
+                <ul class="drive-scoreboard__feed" aria-label="Hits the room still remembers">
+                  @for (row of paintFeed(); track row.id) {
+                    <li
+                      [class.drive-scoreboard__feed--mine]="row.mine"
+                      [class.drive-scoreboard__feed--theirs]="row.theirs"
+                    >{{ row.text }}</li>
+                  }
+                </ul>
+              }
+            </aside>
+          }
+          <div
+            class="drive-cockpit drive-cockpit--street"
+            aria-hidden="true"
+          >
+            <div class="drive-cockpit__hood"></div>
+            <div
+              class="drive-cockpit__wheel"
+              [style.transform]="'translateX(-50%) rotate(' + steeringDegrees() + 'deg)'"
+            >
+              <span class="drive-cockpit__wheel-ring"></span>
+              <span class="drive-cockpit__wheel-spoke drive-cockpit__wheel-spoke--left"></span>
+              <span class="drive-cockpit__wheel-spoke drive-cockpit__wheel-spoke--right"></span>
+              <span class="drive-cockpit__wheel-spoke drive-cockpit__wheel-spoke--bottom"></span>
+              <span class="drive-cockpit__wheel-hub"></span>
+            </div>
+            <div class="drive-cockpit__dash"></div>
+          </div>
+
+          @if (windshield(); as glass) {
+            <div class="drive-windshield" aria-hidden="true">
+              <div class="drive-windshield__glare"></div>
+              <div class="drive-windshield__frame"></div>
+              <div class="drive-windshield__hud">
+                @if (glass.street || glass.look) {
+                  <p class="drive-windshield__line">
+                    @if (glass.street) {
+                      <span class="drive-windshield__street">{{ glass.street }}</span>
+                    }
+                    @if (glass.look) {
+                      <span class="drive-windshield__look">{{ glass.look }}</span>
+                    }
+                  </p>
+                }
+                <div class="drive-windshield__row">
+                  <div class="drive-windshield__cell">
+                    <span class="drive-windshield__label">Speed</span>
+                    <span class="drive-windshield__value" [attr.data-windshield-speed]="glass.speed">
+                      {{ glass.speed }}
+                    </span>
+                    @if (glass.ceiling; as ceiling) {
+                      <span class="drive-windshield__ceiling">{{ ceiling }}</span>
+                    }
+                  </div>
+                  <div class="drive-windshield__cell drive-windshield__cell--compass">
+                    <span class="drive-windshield__label">Heading</span>
+                    <span
+                      class="drive-windshield__tape"
+                      [style.background-position-x.px]="glass.tape"
+                    ></span>
+                    <span
+                      class="drive-windshield__value drive-windshield__value--small"
+                      [attr.data-windshield-bearing]="glass.bearing.toFixed(0)"
+                    >{{ glass.heading }} · {{ glass.bearing.toFixed(0) }}°</span>
+                  </div>
+                  <div class="drive-windshield__cell">
+                    <span class="drive-windshield__label">View</span>
+                    <span
+                      class="drive-windshield__value drive-windshield__value--small"
+                      [attr.data-windshield-altitude]="glass.altitude"
+                    >{{ glass.altitude }}</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          }
+
+          @if (mirrorOn()) {
+            <!-- The rear-view mirror. A carve-out of the picture rather than a
+                 second camera: the cars on it are the same placements the layer
+                 is drawing, projected onto the glass by `mirrorView`. -->
+            <div class="drive-mirror" id="drive-mirror" aria-hidden="true">
+              <div class="drive-mirror__glass">
+                @for (car of mirror(); track $index) {
+                  <span
+                    class="drive-mirror__car"
+                    [attr.data-tone]="car.tone"
+                    [attr.data-police]="car.police ? '1' : null"
+                    [attr.data-depth]="car.depth.toFixed(2)"
+                    [style.left.%]="50 + car.x * 45"
+                    [style.bottom.%]="7 + car.depth * 58"
+                    [style.transform]="'scale(' + (1 - car.depth * 0.4).toFixed(2) + ')'"
+                  ></span>
+                }
+              </div>
+            </div>
+          }
+
+          <div
+            class="drive-hud"
+            id="drive-hud"
+            [style.top.px]="hudTop()"
+            [class.drive-hud--collision]="collision() !== null"
+            [attr.data-lat]="cityHud()?.lat"
+            [attr.data-lon]="cityHud()?.lon"
+            [attr.data-bearing]="cityHud()?.bearing"
+            [attr.data-altitude]="altitude().toFixed(1)"
+            [attr.data-flight-altitude]="roomFlying() ? flightAltitude().toFixed(1) : null"
+            [attr.data-plane-models]="planeModels()"
+            [attr.data-camera]="cameraFrame()"
+            [attr.data-slip]="slipDeg().toFixed(1)"
+            [attr.data-extrusions]="extrusionIds()"
+            [attr.data-pattern]="patternId()"
+            [attr.data-facade]="facadeSwap()"
+            [attr.data-imagery]="imageryState()"
+            [attr.data-ground]="groundIds()"
+            [attr.data-civic]="civicKinds()"
+            [attr.data-signage]="signageKinds()"
+          >
+            <span class="drive-hud__speed">{{ speedText() }}</span>
+            <!-- The page's own scale, on screen: the car and the street are
+                 the same metres the buildings are extruded in, so a person can
+                 hold one against the other rather than take it on trust. -->
+            <span
+              class="drive-hud__scale"
+              [attr.data-car-length]="carLengthMetres"
+              [attr.data-street-width]="streetWidthMetres"
+              title="The drawn car is a 4.6 m saloon and this street is 9.2 m of carriageway — the metres OpenStreetMap's buildings are extruded in"
+            >🚗 {{ carLengthMetres }} m car · {{ streetWidthMetres }} m street</span>
+            @if (roomFlying()) {
+              <span class="drive-hud__flight" role="status">✈ {{ flightText() }}</span>
+            } @else {
+              <span class="drive-hud__altitude">{{ altitudeText() }}</span>
+            }
+            @if (slipText(); as drift) {
+              <span class="drive-hud__slip" role="status">{{ drift }}</span>
+            }
+            @if (lookText(); as look) {
+              <span
+                class="drive-hud__look"
+                [attr.data-look-yaw]="lookYaw().toFixed(0)"
+                [attr.data-look-pitch]="lookPitch().toFixed(0)"
+              >{{ look }}</span>
+            }
+            @if (roamStraightText(); as straightLine) {
+              <span class="drive-hud__line">{{ straightLine }}</span>
+            }
+            @if (policeText(); as police) {
+              <!-- A cruiser behind the car: the chip says so, and the mirror
+                   and the lights are the rest of it. -->
+              <span
+                class="drive-hud__police"
+                role="status"
+                [attr.data-police]="policeMode()"
+                [attr.data-police-limit]="policeLimit()"
+              >{{ police }}</span>
+            }
+            @if (collisionText(); as hit) {
+              <span class="drive-hud__collision" role="status">
+                {{ hit }}
+              </span>
+            }
+            @if (knockedLine(); as knocked) {
+              <span class="drive-hud__knock" role="status">{{ knocked }}</span>
+            }
+            @if (conditionsText(); as conditions) {
+              <span class="drive-hud__weather">{{ conditions }}</span>
+            }
+            @if (gripText(); as grip) {
+              <span class="drive-hud__grip" role="status">{{ grip }}</span>
+            }
+            @if (cityHud()) {
+              <!-- Only once there is a road under the car: a level over no road
+                   would name vehicles nothing is drawing. -->
+              <span
+                class="drive-hud__traffic"
+                role="status"
+                [class.drive-hud__traffic--busy]="trafficLevel() === 'busy' || trafficLevel() === 'jammed'"
+                [class.drive-hud__traffic--clear]="trafficLevel() === 'clear'"
+                [attr.data-traffic]="trafficLevel()"
+                [attr.data-traffic-count]="trafficVehicles()"
+              >{{ trafficText() }}</span>
+              <span class="drive-hud__traffic-note">{{ trafficNote() }}</span>
+              @if (!cityReady() && signBoard().length) {
+                <!-- The board the car is about to pass, as WORDS only where
+                     there is no map to stand it on: in the city view it is a
+                     marker at its own coordinate. Silent when none is near — a
+                     sign is a place, not a claim about the road. -->
+                <span
+                  class="drive-hud__sign"
+                  role="status"
+                  [attr.data-sign]="signHeading()"
+                >
+                  <span class="drive-hud__sign-head">🪧 {{ signHeading() }}</span>
+                  @for (line of signBoard(); track $index) {
+                    <span class="drive-hud__sign-line" [attr.data-sign-line]="$index">{{ line }}</span>
+                  }
+                </span>
+              }
+              @if (alertLine(); as warning) {
+                <!-- A regional notice has no coordinate, so it is a sentence
+                     rather than a place on the road. -->
+                <span class="drive-hud__alert" role="status" [attr.data-alerts]="alertMore() + 1">
+                  <span class="drive-hud__alert-head">
+                    ⚠ AZ 511 alert@if (alertWhere(); as where) { · {{ where }}}
+                  </span>
+                  <span class="drive-hud__alert-text">{{ warning }}</span>
+                  @if (alertMore() > 0) {
+                    <span class="drive-hud__alert-more">+{{ alertMore() }} more in force</span>
+                  }
+                </span>
+              }
+            }
+            @if (poiText(); as places) {
+              <span class="drive-hud__places">{{ places }}</span>
+            }
+            @if (landscapeText(); as land) {
+              <span class="drive-hud__landscape">{{ land }}</span>
+            }
+            @if (cityHud(); as city) {
+              <span class="drive-hud__shot">{{ city.heading }} · {{ city.where }}</span>
+              @if (city.street; as street) {
+                <span class="drive-hud__street">{{ street }}</span>
+              }
+            }
+          </div>
+        }
+
+        @if (cityError(); as cityWhy) {
+          <p class="drive-stage__error">{{ cityWhy }}</p>
+        }
+      </div>
+
+      <div class="drive-pads" aria-label="Drive controls">
+        <button
+          type="button"
+          class="drive-pad drive-pad--left"
+          aria-label="Steer left"
+          [class.drive-pad--on]="left()"
+          (pointerdown)="hold('left', true)"
+          (pointerup)="hold('left', false)"
+          (pointerleave)="hold('left', false)"
+          (pointercancel)="hold('left', false)"
+          (contextmenu)="$event.preventDefault()"
+        >◀</button>
+        <button
+          type="button"
+          class="drive-pad drive-pad--up"
+          aria-label="Accelerate"
+          [class.drive-pad--on]="throttle()"
+          (pointerdown)="hold('throttle', true)"
+          (pointerup)="hold('throttle', false)"
+          (pointerleave)="hold('throttle', false)"
+          (pointercancel)="hold('throttle', false)"
+          (contextmenu)="$event.preventDefault()"
+        >▲</button>
+        <button
+          type="button"
+          class="drive-pad drive-pad--down"
+          aria-label="Brake and reverse"
+          title="Brakes, then backs the car up once it has stopped"
+          [class.drive-pad--on]="brake()"
+          (pointerdown)="hold('brake', true)"
+          (pointerup)="hold('brake', false)"
+          (pointerleave)="hold('brake', false)"
+          (pointercancel)="hold('brake', false)"
+          (contextmenu)="$event.preventDefault()"
+        >▼</button>
+        <button
+          type="button"
+          class="drive-pad drive-pad--right"
+          aria-label="Steer right"
+          [class.drive-pad--on]="right()"
+          (pointerdown)="hold('right', true)"
+          (pointerup)="hold('right', false)"
+          (pointerleave)="hold('right', false)"
+          (pointercancel)="hold('right', false)"
+          (contextmenu)="$event.preventDefault()"
+        >▶</button>
+        <button
+          type="button"
+          class="drive-pad drive-pad--fire"
+          aria-label="Fire"
+          [title]="
+            multiplayer.online()
+              ? 'Fire a paintball (Space fires too)'
+              : 'Join the free-for-all first — paintballs are the room’s'
+          "
+          [class.drive-pad--on]="fire()"
+          (pointerdown)="pressFire()"
+          (pointerup)="fire.set(false)"
+          (pointerleave)="fire.set(false)"
+          (pointercancel)="fire.set(false)"
+          (contextmenu)="$event.preventDefault()"
+        >●</button>
+      </div>
+
+      <!-- The view height: the arrows, a pad's D-pad, or these two. The car is
+           the road; only the camera can rise over it. -->
+      <div class="drive-lift" aria-label="View height">
+        <button
+          type="button"
+          class="drive-btn drive-lift__up"
+          aria-label="Higher"
+          title="Lift the view over the street"
+          [class.drive-btn--go]="up()"
+          (pointerdown)="hold('up', true)"
+          (pointerup)="hold('up', false)"
+          (pointerleave)="hold('up', false)"
+          (pointercancel)="hold('up', false)"
+          (contextmenu)="$event.preventDefault()"
+        >⬆ Higher</button>
+        <button
+          type="button"
+          class="drive-btn drive-lift__down"
+          aria-label="Lower"
+          title="Bring the view back down to the road"
+          [class.drive-btn--go]="down()"
+          (pointerdown)="hold('down', true)"
+          (pointerup)="hold('down', false)"
+          (pointerleave)="hold('down', false)"
+          (pointercancel)="hold('down', false)"
+          (contextmenu)="$event.preventDefault()"
+        >⬇ Lower</button>
+      </div>
+
+      @if (sequence().length > 1 && overtureOpen()) {
+        <!-- The same panel, over the street. A dialog because a drive is
+             immersive: the setup form is hidden, and this is the one control
+             that changes what the street is drawn FROM. -->
+        <div
+          class="drive-sheet"
+          id="drive-overture-sheet"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="drive-sheet-heading"
+        >
+          <div class="drive-sheet__panel">
+            <div class="drive-sheet__head">
+              <h2 id="drive-sheet-heading">Buildings on this street</h2>
+              <button
+                type="button"
+                class="drive-btn drive-btn--quiet"
+                id="drive-overture-close"
+                (click)="closeOverturePanel()"
+                title="Back to the street (Escape)"
+              >
+                ✕ Close
+              </button>
+            </div>
+            <ng-container *ngTemplateOutlet="overturePanel"></ng-container>
+          </div>
+        </div>
+      }
+
+      <div class="drive-actions">
+        @if (controllerName(); as controller) {
+          <span class="drive-controller" role="status">🎮 {{ controller }} connected</span>
+        } @else {
+          <span class="drive-controller drive-controller--off">
+            🎮 Connect a gamepad and press any button
+          </span>
+        }
+        <button type="button" class="drive-btn" [disabled]="!running()" (click)="stopDrive()">
+          ⏹ Stop
+        </button>
+        @if (finished()) {
+          <button type="button" class="drive-btn drive-btn--go" (click)="startAgain()">
+            ↻ Drive again
+          </button>
+        }
+      </div>
+
+      <p class="drive-hint">
+        W/S accelerate and brake, A/D or the left and right arrows steer, and the
+        up and down arrows lift the view over the street and set it back down
+        (the Higher and Lower buttons do the same) — the car stays on the road,
+        the camera is what climbs. A gamepad's triggers are analog: a trigger
+        pulled halfway accelerates halfway. In multiplayer,
+        Space or the gamepad X button fires a paintball from the roof marker:
+        a hit on another player's car is a point, three hits wreck it, and the
+        paint stays on the car it hit for a moment (a miss costs nothing). The
+        street camera rides at a
+        windscreen's eye: a map camera aims by zoom, so the zoom is derived from
+        the stage — about four metres off the road at any screen size — and the
+        windscreen frame and the cockpit carry the last of that read.
+        The camera follows the
+        road continuously over OpenStreetMap building footprints and AWS
+        Terrarium elevation tiles. Buildings take their colour and height from
+        their own tags, and their windows light up after dark; mapped lane paint,
+        traffic controls, stop/yield signs, crossings, street lamps, trees,
+        benches, bus stops, fire hydrants, post boxes and bins come from the
+        OpenStreetMap read, and steering onto the pavement knocks one over —
+        a building is the only thing that stops the car. The down pad (or S)
+        brakes, and backs the car up once it has stopped, which is how a wrong
+        turn is undone. Hospitals, schools, stations, shops and other tagged
+        places wear their own badge on the building, with a logo where one can
+        be fetched, and the plan view in the corner shows the next blocks from
+        above with a legend naming the places its dots are. A street a roam
+        found once is saved on this box, so the same corner drives again without
+        asking the map service (and still drives when it is down) — Read this
+        street again is the press that asks anyway — and a press that finds
+        nothing asks again by itself. The Light chips move the
+        sun and the sky, and Auto follows this box's clock and weather.
+        Gamepad: the left stick drives — left and right steer, up accelerates
+        and down brakes, then reverses — and the right trigger accelerates and
+        the left trigger brakes beside it, both by how far they are pulled. The
+        right stick looks around at any time (up lifts the view to the horizon,
+        side to side turns it) without pressing anything first, and the view
+        eases back down the road the moment the stick is released — a glance,
+        not a mode; the Free look chip, a drag and Q/E R/F stay where they are
+        put. The street camera projects a cluster on the windscreen with the
+        speed, the heading on a sliding compass tape and the view height, so
+        which way the car points is readable without the corner panel, and the
+        drive stays in that camera — there is no second one to switch to. The
+        D-pad up and down move the view height, and A and B are the
+        full-accelerate and full-brake pair.
+      </p>
+    </section>
+  }
+</section>

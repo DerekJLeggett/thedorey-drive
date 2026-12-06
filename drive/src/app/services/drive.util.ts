@@ -1,0 +1,686 @@
+import type { MapillaryStatus, StreetImage } from '../models/mapillary.model';
+
+/**
+ * The drive view's numbers, kept pure so they can be pinned without WebGL.
+ *
+ * A Mapillary sequence is a straight walk of pictures a few metres apart; the
+ * page walks it by METRES rather than by picture, so the road speeds up and
+ * slows down like a vehicle instead of ticking from shot to shot. Everything
+ * here is arithmetic over the shell's own rows — no clock, no DOM.
+ */
+export const DRIVE = {
+  /**
+   * The ceiling, and it is a DRIVE'S, not a road's: a street is 25-45, so this
+   * is the speed a person asks for once, not the one the page expects. It costs
+   * nothing to allow — the camera and the collision step are the same at 120 as
+   * at 55 — so 120 keeps a long straight fun and still leaves the last third of
+   * the dial for a genuine mistake.
+   */
+  maxMph: 120,
+  accelMphPerSec: 20,
+  brakeMphPerSec: 42,
+  coastMphPerSec: 7,
+  mphToMetresPerSec: 0.44704,
+  /** Reverse: the brake pedal backs the car up once it has stopped. */
+  reverseMph: 12,
+  reverseMphPerSec: 9,
+  /**
+   * How far either side of the centre line a steered picture may sit.
+   *
+   * This bounds the PICTURE view only (`steerOffset`); the city drive is a
+   * free roam on a plane and is not clamped to the road, which is why a prop
+   * 6.66 m out is reachable there.
+   */
+  maxOffsetM: 3.2,
+  steerMetresPerSec: 4.5,
+  /** A hidden tab returns with a huge delta; never teleport the car. */
+  maxFrameSec: 0.08,
+  metresPerMile: 1609.344,
+} as const;
+
+export type DrivePad = 'throttle' | 'brake' | 'left' | 'right' | 'up' | 'down';
+
+/**
+ * How hard a control is held, as a fraction of its travel.
+ *
+ * A gamepad trigger is ANALOG, and a throttle that only knows `pressed` is a
+ * switch: a flight stick's spring-loaded trigger half-pulled is half a request
+ * for power, and the same pull on a brake pedal is half the deceleration. A key
+ * or an on-screen pad has no travel, so a press is 1. Anything unreadable is 0
+ * rather than NaN — a controller that reports nothing is not a full pull.
+ */
+export function holdAmount(value: number | boolean): number {
+  if (typeof value === 'boolean') {
+    return value ? 1 : 0;
+  }
+  return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0;
+}
+
+/**
+ * The engine's own numbers, in Hz and linear gain.
+ *
+ * The sound is SYNTHESIZED, because this app ships no audio assets and a drive
+ * should not download a sample to make a noise. The gains are deliberately
+ * small (a sawtooth at 0.3 is loud on a TV) and the pitch walks a sixth of the
+ * range at most per octave-shaped curve, so a car at 60 mph sounds like a car
+ * and not like a siren.
+ */
+export const ENGINE = {
+  /** Idle, and the floor a stationary engine still hums at while revving. */
+  idleHz: 46,
+  /** Flat out at `DRIVE.maxMph`. */
+  maxHz: 132,
+  idleGain: 0.035,
+  /** How much a pressed throttle adds to the hum. */
+  loadGain: 0.12,
+  /** How much speed alone adds, for a car coasting with the pedal up. */
+  speedGain: 0.05,
+  /** Brake squeal, only while the car is really moving. */
+  brakeGain: 0.16,
+  /** Below this a car is stationary, so nothing is heard and nothing brakes. */
+  stillMph: 0.4,
+  /** A brake at walking pace is a pad, not a squeal. */
+  brakeMinMph: 3,
+} as const;
+
+export interface EngineTone {
+  /** The engine's pitch, Hz. */
+  freqHz: number;
+  /** 0–1: what the engine hum is worth this frame (0 is silence). */
+  gain: number;
+  /** 0–1: the brake's own noise, on top of the engine. */
+  brakeGain: number;
+}
+
+/**
+ * What the car should sound like, from what it is doing.
+ *
+ * A stationary car with the pedal up is SILENT on purpose: an always-on hum is
+ * noise a person cannot turn off without muting the page, and this is a
+ * background drive, not a simulator. Throttle adds pitch and volume at a
+ * standstill (revving), speed raises the pitch steeply and the volume gently,
+ * and the brake is its own layer — audible only above `brakeMinMph`, where a
+ * brake makes a sound rather than a stop.
+ */
+export function engineTone(input: {
+  speedMph: number;
+  throttle?: number | boolean;
+  brake?: number | boolean;
+}): EngineTone {
+  const speed = Number.isFinite(input.speedMph)
+    ? Math.min(DRIVE.maxMph, Math.max(0, input.speedMph))
+    : 0;
+  const throttle = holdAmount(input.throttle ?? 0);
+  const brake = holdAmount(input.brake ?? 0);
+  const part = speed / DRIVE.maxMph;
+  const pitch = part ** 0.65;
+  const freqHz = ENGINE.idleHz + (ENGINE.maxHz - ENGINE.idleHz) * pitch + throttle * 12;
+  const moving = speed > ENGINE.stillMph;
+  const gain =
+    !moving && throttle < 0.02
+      ? 0
+      : Math.min(0.35, ENGINE.idleGain + ENGINE.loadGain * throttle + ENGINE.speedGain * pitch);
+  const brakeGain =
+    speed > ENGINE.brakeMinMph && brake > 0.02
+      ? Math.min(0.25, ENGINE.brakeGain * brake * Math.min(1, speed / 25))
+      : 0;
+  return { freqHz, gain, brakeGain };
+}
+
+export interface DrivePoint {
+  /** The picture the viewer is nearest to (0-based). */
+  index: number;
+  /** The picture being blended towards; equals `index` at either end. */
+  next: number;
+  /** 0 at `index`, 1 at `next`. */
+  blend: number;
+}
+
+export interface DrivePlace {
+  name: string;
+  lat: number;
+  lon: number;
+}
+
+/** A few streets worth starting on, one per continent and a couple of islands. */
+export const PRESETS: readonly DrivePlace[] = [
+  { name: 'Phoenix', lat: 33.4484, lon: -112.074 },
+  { name: 'Manhattan', lat: 40.758, lon: -73.9855 },
+  { name: 'London', lat: 51.5074, lon: -0.1278 },
+  { name: 'Paris', lat: 48.8586, lon: 2.2945 },
+  { name: 'Tokyo', lat: 35.6595, lon: 139.7005 },
+  { name: 'Sydney', lat: -33.8688, lon: 151.2093 },
+  { name: 'Rio', lat: -22.9519, lon: -43.2105 },
+  { name: 'Cape Town', lat: -33.9249, lon: 18.4241 },
+  { name: 'Singapore', lat: 1.2834, lon: 103.8607 },
+  { name: 'Reykjavík', lat: 64.1466, lon: -21.9426 },
+];
+
+export function clamp(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) {
+    return min;
+  }
+  return Math.min(max, Math.max(min, value));
+}
+
+/** Great-circle metres between two points. */
+export function haversineMetres(
+  fromLat: number,
+  fromLon: number,
+  toLat: number,
+  toLon: number,
+): number {
+  const radians = (degrees: number) => (degrees * Math.PI) / 180;
+  const dLat = radians(toLat - fromLat);
+  const dLon = radians(toLon - fromLon);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(radians(fromLat)) * Math.cos(radians(toLat)) * Math.sin(dLon / 2) ** 2;
+  return 6_371_000 * 2 * Math.asin(Math.min(1, Math.sqrt(a)));
+}
+
+/** Metres from the first picture to each picture, in drive order. */
+export function cumulativeMetres(rows: StreetImage[]): number[] {
+  const out: number[] = [];
+  let total = 0;
+  rows.forEach((row, index) => {
+    if (index > 0) {
+      const previous = rows[index - 1];
+      total += haversineMetres(previous.lat, previous.lon, row.lat, row.lon);
+    }
+    out.push(total);
+  });
+  return out;
+}
+
+export function sequenceMetres(cumulative: number[]): number {
+  return cumulative.length ? cumulative[cumulative.length - 1] : 0;
+}
+
+/** Where a travelled distance sits along the sequence, and how much to blend. */
+export function driveAt(cumulative: number[], metres: number): DrivePoint {
+  const last = cumulative.length - 1;
+  if (last <= 0) {
+    return { index: 0, next: 0, blend: 0 };
+  }
+  const at = clamp(metres, 0, cumulative[last]);
+  let index = 0;
+  while (index < last && cumulative[index + 1] <= at) {
+    index += 1;
+  }
+  if (index >= last) {
+    return { index: last, next: last, blend: 0 };
+  }
+  const span = cumulative[index + 1] - cumulative[index];
+  const blend = span > 0.01 ? clamp((at - cumulative[index]) / span, 0, 1) : 0;
+  return { index, next: index + 1, blend };
+}
+
+/**
+ * One frame of the speedometer: accelerate, brake, or coast down.
+ *
+ * Both pedals are AMOUNTS, not switches (see `holdAmount`): a trigger pulled
+ * halfway accelerates at half the rate, so the car's speed rises in proportion
+ * to the travel pulled rather than jumping to a full-throttle climb. A key press
+ * is 1 and behaves exactly as it always did.
+ */
+export function integrateSpeed(
+  mph: number,
+  throttle: number | boolean,
+  brake: number | boolean,
+  dtSec: number,
+  maxMph: number = DRIVE.maxMph,
+): number {
+  const dt = clamp(dtSec, 0, DRIVE.maxFrameSec);
+  const start = clamp(mph, -DRIVE.reverseMph, maxMph);
+  const gas = holdAmount(throttle);
+  const pedal = holdAmount(brake);
+  // The brake is the same pedal in both directions: it slows a moving car to a
+  // stop and then backs it up, which is what the down pad still read as dead
+  // below 1 mph. Throttle from a reverse stops the car before driving it on.
+  if (gas > 0) {
+    return clamp(start + DRIVE.accelMphPerSec * gas * dt, -DRIVE.reverseMph, maxMph);
+  }
+  if (pedal > 0) {
+    // Braking always brings the car to rest first; reverse is the NEXT frame.
+    // A crawl that turned straight into backwards motion read as a bug.
+    if (start > 0) {
+      return clamp(start - DRIVE.brakeMphPerSec * pedal * dt, 0, maxMph);
+    }
+    return clamp(start - DRIVE.reverseMphPerSec * pedal * dt, -DRIVE.reverseMph, 0);
+  }
+  // Coasting comes back to rest from either side, never through it.
+  const coast = Math.sign(start) * Math.min(Math.abs(start), DRIVE.coastMphPerSec * dt);
+  return clamp(start - coast, -DRIVE.reverseMph, maxMph);
+}
+
+/**
+ * How high over the street the drive's camera may climb, in metres.
+ *
+ * Up and down are the VIEW's height, not the car's: the street is the road a
+ * person is driving, and the camera is the only thing that can rise over it (a
+ * car that flew would have to leave the road the whole page is built on). The
+ * mapping from a height to a zoom and a tilt is the camera's own business — see
+ * `cityCameraView`.
+ */
+export const ALTITUDE = {
+  /** High enough to see a district; low enough that the street is still there. */
+  maxM: 120,
+  /**
+   * Metres a second at full press. Rising and lowering a view is a press, not a
+   * climb, and the same linear rule as the pedals: half the travel is half the
+   * rate.
+   */
+  metresPerSec: 30,
+} as const;
+
+/** One frame of the view height: up, down, or neither. Never leaves 0..max. */
+export function integrateAltitude(
+  metres: number,
+  up: number | boolean,
+  down: number | boolean,
+  dtSec: number,
+): number {
+  const dt = clamp(dtSec, 0, DRIVE.maxFrameSec);
+  const start = clamp(metres, 0, ALTITUDE.maxM);
+  const rise = holdAmount(up) - holdAmount(down);
+  return clamp(start + rise * ALTITUDE.metresPerSec * dt, 0, ALTITUDE.maxM);
+}
+
+/** `street level` or `18 m up`, for the HUD. */
+export function altitudeLine(metres: number): string {
+  const height = Math.round(clamp(metres, 0, ALTITUDE.maxM));
+  return height <= 0 ? 'street level' : `${height} m up`;
+}
+
+/**
+ * `70 m up` for a FLIER, at the room's ceiling rather than the camera's.
+ *
+ * `altitudeLine` clamps to the view height (120 m) because a car's camera never
+ * goes higher; a plane may climb to 300, and a HUD that stopped reading at 120
+ * would claim the ceiling at less than half of it.
+ */
+export function flightAltitudeLine(metres: number, ceiling = 300): string {
+  const height = Math.round(clamp(metres, 0, ceiling));
+  return height <= 0 ? 'on the road' : `${height} m up`;
+}
+
+/** Lateral position on the road: left/right moves it, idle drifts back to centre. */
+export function steerOffset(offsetM: number, direction: number, dtSec: number): number {
+  const dt = clamp(dtSec, 0, DRIVE.maxFrameSec);
+  const start = clamp(offsetM, -DRIVE.maxOffsetM, DRIVE.maxOffsetM);
+  const input = clamp(direction, -1, 1);
+  if (input === 0) {
+    const back = Math.sign(start) * Math.min(Math.abs(start), DRIVE.steerMetresPerSec * 0.6 * dt);
+    return clamp(start - back, -DRIVE.maxOffsetM, DRIVE.maxOffsetM);
+  }
+  return clamp(start + input * DRIVE.steerMetresPerSec * dt, -DRIVE.maxOffsetM, DRIVE.maxOffsetM);
+}
+
+/**
+ * The arcade vehicle's numbers.
+ *
+ * There is deliberately no tyre model here: nothing in a lateral-force curve or
+ * a weight-transfer term can be FELT through a thumbstick, and on a 6 m street
+ * the only thing a simulator's numbers buy is a car that is harder to place.
+ * What this models is the three things a person does notice — the wheel takes a
+ * moment to reach lock, a car cannot rotate while it is standing still, and a
+ * hard corner at speed runs WIDE rather than turning like a turntable.
+ *
+ * The numbers are tuned for a full-throw thumbstick on a TV: full lock is about
+ * a third of a second, slip only begins at ~17 mph (a street corner is not a
+ * drift), and no slide scrubs more than 6 mph a second ON DRY TARMAC, so a
+ * long corner is still a drive rather than a spin cycle. A wet or snowy road
+ * passes a lower `grip` (see `city-drive.util.ts`'s `roadCondition`), which
+ * widens the slip and sheds more speed through it — the same corner, driven
+ * less well.
+ *
+ * The same numbers live in `multiplayer.rs` (`STEER_*`/`YAW_*`/`SLIP_*`), so a
+ * room's car and a solo car are one vehicle. Change both together; the Rust
+ * test `the_room_turns_like_the_page_and_never_on_the_spot` is where a drift
+ * between them shows up.
+ */
+export const VEHICLE = {
+  /** Full lock in about a third of a second. */
+  steerRatePerSec: 3.2,
+  /** A release centres the wheels faster than a press winds them on. */
+  steerReturnPerSec: 6,
+  /** Degrees a second at full lock, before the speed curve below. */
+  yawDegPerSec: 58,
+  /** Below this the wheels barely roll, so the nose barely comes round. */
+  yawFloorMps: 2.6,
+  /** The speed at which the curve has already halved the yaw rate. */
+  yawHalfMps: 34,
+  /** The slip angle at full lock once the car is really moving. */
+  slipDeg: 20,
+  /** Parking is never a drift, so slip arrives above this speed (~17 mph). */
+  slipFromMps: 7.5,
+  /** Full slip at ~54 mph, where a corner really is a slide. */
+  slipFullMps: 24,
+  /** Rubber scrubbed off in a slide, at full slip, in mph a second. */
+  scrubMphPerSec: 6,
+  /** The angle below which the HUD says nothing: a corner is not a drift. */
+  slipNoticeDeg: 4,
+} as const;
+
+/** One frame of the steering wheel: it eases toward the input, never steps. */
+export function steerToward(steer: number, input: number, dtSec: number): number {
+  const dt = clamp(dtSec, 0, DRIVE.maxFrameSec);
+  const start = clamp(steer, -1, 1);
+  const want = clamp(input, -1, 1);
+  // Winding on and straightening are separate rates, so letting go always
+  // straightens faster than holding on turns. Crossing the centre is a
+  // straighten too: the wheels pass through zero before they turn the other way.
+  const centring = want === 0 || (start !== 0 && Math.sign(start) !== Math.sign(want));
+  const rate = centring ? VEHICLE.steerReturnPerSec : VEHICLE.steerRatePerSec;
+  const delta = want - start;
+  const step = rate * dt;
+  return Math.abs(delta) <= step ? want : start + Math.sign(delta) * step;
+}
+
+/**
+ * How much of full lock becomes yaw at this speed.
+ *
+ * Zero at a standstill — a car is not a turntable — most just off idle, and
+ * ebbing as speed rises, which is arcade understeer: a fast corner feels wide
+ * because the nose is allowed less rotation the faster it is going.
+ */
+export function yawShare(mps: number): number {
+  const speed = Math.abs(mps);
+  const rolling = clamp(speed / VEHICLE.yawFloorMps, 0, 1);
+  return rolling / (1 + speed / VEHICLE.yawHalfMps);
+}
+
+/** The share of the full slip angle this speed can hold, 0..1. */
+export function slipShare(mps: number): number {
+  const speed = Math.abs(mps);
+  return clamp(
+    (speed - VEHICLE.slipFromMps) / (VEHICLE.slipFullMps - VEHICLE.slipFromMps),
+    0,
+    1,
+  );
+}
+
+/**
+ * How far the nose points off the way the car is travelling, in degrees.
+ *
+ * Positive is a right-hand corner: the nose is right of the travel, which is
+ * what a drift looks like from the pavement. It mirrors with reverse, so a car
+ * backing round a corner reads the same way it drives round one.
+ */
+export function slipDeg(steer: number, mps: number): number {
+  const sign = mps < 0 ? -1 : 1;
+  return clamp(steer, -1, 1) * VEHICLE.slipDeg * slipShare(mps) * sign;
+}
+
+/**
+ * The HUD's word for a slide, or null when the car is driving normally.
+ *
+ * The angle alone is a number nobody can size (is 12° a lot?), so it says which
+ * way the car is travelling relative to its nose — the direction a drift is
+ * seen from the pavement. Silence below `slipNoticeDeg`: a car cornering at 25
+ * mph is not drifting, and a permanent line reads as a gauge rather than news.
+ * NaN is silence, never a made-up angle.
+ */
+export function slipLine(deg: number): string | null {
+  if (!Number.isFinite(deg)) {
+    return null;
+  }
+  const angle = Math.abs(deg);
+  if (angle < VEHICLE.slipNoticeDeg) {
+    return null;
+  }
+  return `Drifting ${Math.round(angle)}° ${deg > 0 ? 'right' : 'left'}`;
+}
+
+/** A car's frame: where it points, which way it carries, and how hard it is turning. */
+export interface VehicleState {
+  /** Signed forward speed, mph. */
+  speedMph: number;
+  /** The way the NOSE points, degrees clockwise from north. */
+  bearing: number;
+  /** The steering wheel, -1..1. Smoothed by `stepVehicle`, never the raw press. */
+  steer: number;
+}
+
+export interface VehicleStep extends VehicleState {
+  /** The way the car is actually TRAVELLING, degrees (the nose minus the slip). */
+  moveBearing: number;
+  /** Slip angle in degrees, positive with the nose right of the travel. */
+  slipDeg: number;
+}
+
+/**
+ * One frame of the car: the wheel, the nose, and the direction it carries.
+ *
+ * The nose and the travel are two bearings on purpose. A car turned by the
+ * steering alone would pivot on its centre line and a corner would look like a
+ * camera strafe; here the nose comes round at a rate the speed allows, the car
+ * keeps travelling a few degrees off it (the slip), and the position step uses
+ * THAT — so a hard corner at speed runs wide, and straightening up pulls it
+ * back onto the line. Speed is the existing `integrateSpeed`, so the pedals, the
+ * reverse gear and the 120 mph ceiling are untouched.
+ */
+export function stepVehicle(
+  state: VehicleState,
+  input: { throttle: number | boolean; brake: number | boolean; steering: number },
+  dtSec: number,
+  maxMph: number = DRIVE.maxMph,
+  /** Tyre bite, 1 dry: less grip is a wider slip (see `roadCondition`). */
+  grip: number = 1,
+): VehicleStep {
+  const dt = clamp(dtSec, 0, DRIVE.maxFrameSec);
+  const traction = clamp(grip, 0.2, 1);
+  const steer = steerToward(state.steer, input.steering, dt);
+  const driven = integrateSpeed(state.speedMph, input.throttle, input.brake, dt, maxMph);
+  const mps = driven * DRIVE.mphToMetresPerSec;
+  // Reversing swings the nose the other way, and a stopped car does not swing
+  // it at all: `sign(0)` is 0, which is exactly a turntable that is off. Less
+  // grip is a slower turn of the nose as well — a slick road is steered early.
+  const yaw = steer * VEHICLE.yawDegPerSec * yawShare(mps) * Math.sign(mps) * traction;
+  const bearing = (((state.bearing + yaw * dt) % 360) + 360) % 360;
+  // The same wheel carries further off the nose the less bite it has. Capped
+  // at 1.6x the dry angle: a slide still has to read as a car, not a spinner.
+  const slip = clamp(
+    slipDeg(steer, mps) / traction,
+    -VEHICLE.slipDeg * 1.6,
+    VEHICLE.slipDeg * 1.6,
+  );
+  const moveBearing = (((bearing - slip) % 360) + 360) % 360;
+  // A slide costs speed, in the square of the slip: a long drift is a slow one.
+  // Less grip costs MORE, because the tyres have less to push the car along
+  // with — the same slide on a wet road sheds speed faster than on dry tarmac.
+  const slide = clamp(Math.abs(slip) / VEHICLE.slipDeg, 0, 1);
+  const scrub = (VEHICLE.scrubMphPerSec * slide * slide * dt) / traction;
+  const speedMph = driven - Math.sign(driven) * Math.min(Math.abs(driven), scrub);
+  return { speedMph, bearing, moveBearing, steer, slipDeg: slip };
+}
+
+/**
+ * The shell's own sentence out of a rejected invoke.
+ *
+ * Tauri rejects with the Rust error STRING, not an `Error`, so a page that only
+ * reads `(error as Error).message` gets `undefined` and replaces the one
+ * sentence worth showing with a generic apology (bench 2026-11-23: the live
+ * drive page answered "Mapillary could not answer." over the shell's "No
+ * Mapillary token is saved on this box yet…").
+ */
+export function reasonText(error: unknown, fallback: string): string {
+  if (typeof error === 'string' && error.trim()) {
+    return error.trim();
+  }
+  if (error instanceof Error && error.message.trim()) {
+    return error.message.trim();
+  }
+  if (error && typeof error === 'object' && 'message' in error) {
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === 'string' && message.trim()) {
+      return message.trim();
+    }
+  }
+  return fallback;
+}
+
+/** `33.4484° N, 112.0740° W` — the same shape the world page prints. */
+export function placeText(lat: number, lon: number): string {
+  const ns = lat >= 0 ? 'N' : 'S';
+  const we = lon >= 0 ? 'E' : 'W';
+  return `${Math.abs(lat).toFixed(4)}° ${ns}, ${Math.abs(lon).toFixed(4)}° ${we}`;
+}
+
+export function speedLine(mph: number): string {
+  const speed = clamp(mph, -DRIVE.reverseMph, DRIVE.maxMph);
+  const shown = Math.round(Math.abs(speed));
+  // A reversing car reads its own speed and says which way it is going: a
+  // second odometer falling with "6 mph" beside it reads as a bug.
+  return shown === 0 ? '0 mph' : `${shown} mph${speed < 0 ? ' R' : ''}`;
+}
+
+export function captureYear(ms: number | null): string {
+  if (!ms || !Number.isFinite(ms)) {
+    return 'year unknown';
+  }
+  return String(new Date(ms).getUTCFullYear());
+}
+
+/** The years a sequence was captured, as one label: `2019` or `2018–2020`. */
+export function yearSpan(rows: StreetImage[]): string {
+  const years = rows
+    .map((row) => row.captured_at_ms)
+    .filter((ms): ms is number => !!ms && Number.isFinite(ms))
+    .map((ms) => new Date(ms).getUTCFullYear());
+  if (!years.length) {
+    return 'year unknown';
+  }
+  const low = Math.min(...years);
+  const high = Math.max(...years);
+  return low === high ? String(low) : `${low}–${high}`;
+}
+
+export function progressLine(
+  metres: number,
+  totalMetres: number,
+  points: number,
+  at: DrivePoint,
+): string {
+  const miles = clamp(metres, 0, totalMetres) / DRIVE.metresPerMile;
+  const total = totalMetres / DRIVE.metresPerMile;
+  const point = Math.min(Math.max(1, points), at.index + 1);
+  return `${miles.toFixed(2)} of ${total.toFixed(2)} mi · point ${point} of ${Math.max(1, points)}`;
+}
+
+/** One drivable street: a sequence, as the area read must present it. */
+export interface StreetOption {
+  sequence: string;
+  firstImageId: string;
+  shots: number;
+  /** The nearest picture's distance from the point asked about, in miles. */
+  miles: number | null;
+  label: string;
+  meta: string;
+}
+
+/**
+ * Group an area read into streets. Mapillary answers pictures, and several of
+ * them share a sequence — only a sequence can be driven, so a lone picture is
+ * left out rather than offered as a one-shot street.
+ */
+export function streetOptions(rows: StreetImage[]): StreetOption[] {
+  const bySequence = new Map<string, StreetImage[]>();
+  for (const row of rows) {
+    const sequence = (row.sequence ?? '').trim();
+    if (!sequence) {
+      continue;
+    }
+    const list = bySequence.get(sequence);
+    if (list) {
+      list.push(row);
+    } else {
+      bySequence.set(sequence, [row]);
+    }
+  }
+  const out: StreetOption[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    const sequence = (row.sequence ?? '').trim();
+    if (!sequence || seen.has(sequence)) {
+      continue;
+    }
+    seen.add(sequence);
+    const shots = bySequence.get(sequence) ?? [row];
+    const miles =
+      typeof row.miles === 'number' && Number.isFinite(row.miles) ? row.miles : null;
+    const pano = shots.some((shot) => shot.is_pano);
+    out.push({
+      sequence,
+      firstImageId: row.id,
+      shots: shots.length,
+      miles,
+      label: `${shots.length} picture${shots.length === 1 ? '' : 's'} from ${yearSpan(shots)}`,
+      meta: `${miles === null ? 'distance unknown' : `${miles.toFixed(2)} mi away`}${
+        pano ? ' · panorama' : ''
+      }`,
+    });
+  }
+  return out;
+}
+
+/** Which credential answers a read, and what that means. */
+export interface CredentialLine {
+  /** One short name, for the badge. */
+  label: string;
+  /** What it is, or what to do when there is none. */
+  detail: string;
+}
+
+/**
+ * The Mapillary credential in force, in the page's own words.
+ *
+ * Three different things answer a read on this box — a saved client token, a
+ * saved client id + secret the shell joins into one, or `MAPILLARY_TOKEN` from
+ * the deployment — and `configured` alone cannot say WHICH one a paste
+ * replaced. Bench 2026-11-24: the dashboard's secret column copies as
+ * `MLY||<secret>` (a token with no client id), the page read "configured", and
+ * the only symptom was an empty street list. The shell's `secretOnly` flag is
+ * its own verdict on that stored value, so this never has to match the note's
+ * wording to find out.
+ */
+export function credentialLine(status: MapillaryStatus | null): CredentialLine {
+  if (!status) {
+    return {
+      label: 'Unknown',
+      detail: 'This build cannot read the Mapillary status, so it cannot say which credential is in force.',
+    };
+  }
+  if (status.secretOnly) {
+    return {
+      label: 'Client secret only',
+      detail:
+        "The value saved here is the app's client SECRET (the dashboard's secret column copies as MLY||… with no client id), which the image endpoint answers with an empty list for ever. Save the client id and the secret together, or paste the Client token.",
+    };
+  }
+  switch (status.source) {
+    case 'settings':
+      return {
+        label: 'Client token',
+        detail: 'Using the client token saved on this box — an images read is a read-only query with it.',
+      };
+    case 'client':
+      return {
+        label: 'Client id + secret',
+        detail:
+          'Using the client id and secret saved on this box; the shell joins them into the client token for every read.',
+      };
+    case 'environment':
+      return {
+        label: 'MAPILLARY_TOKEN',
+        detail: 'Using the MAPILLARY_TOKEN this box was started with — nothing is saved in its settings.',
+      };
+    default:
+      return {
+        label: 'No credential',
+        detail:
+          'No usable Mapillary credential yet. Paste the Client token from the dashboard, or the Client id and its secret, before pressing Find streets.',
+      };
+  }
+}
