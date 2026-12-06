@@ -14,12 +14,13 @@
  *
  * What it does NOT do, on purpose:
  *
- * - No AZ 511 traffic. The feed needs a developer key, and the page reads the
- *   SHELL's shaped rows (cameras and weather stations joined by `source_id`,
- *   events with the shell's own closure verdict). A host that wants traffic
- *   sets `DRIVE_TRAFFIC_API` to a base implementing the four routes below and
- *   the page picks it up; without one the drive says the feed is not
- *   configured, which is true.
+ * - No AZ 511 traffic UNLESS a key is set. The feed needs a developer key, so
+ *   it is read HERE and shaped by `az511.mjs` (a port of the shell's rules);
+ *   the page then reads this host's `/api/az511/*` and the key never reaches
+ *   the browser. With no key those routes answer `configured: false` and a
+ *   sentence naming where keys come from. `DRIVE_TRAFFIC_API` points the page
+ *   at a DIFFERENT base instead (an external proxy), which is why the routes
+ *   below are documented rather than required:
  * - No room. The multiplayer room is the desktop shell's (`multiplayer.rs`),
  *   it owns the physics, and it refuses every peer that is not on the local
  *   network — so a public room is a different service, not this file.
@@ -31,6 +32,7 @@
  *
  * Usage:  node server.mjs   (PORT=8090 HOST=0.0.0.0 node server.mjs)
  */
+import { feed as az511Feed, status as az511Status } from './az511.mjs';
 import { createReadStream, existsSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname, join, normalize, resolve, sep } from 'node:path';
@@ -42,6 +44,9 @@ const PORT = Number(process.env.PORT ?? 8090);
 const HOST = process.env.HOST ?? '127.0.0.1';
 const TRAFFIC_API = (process.env.DRIVE_TRAFFIC_API ?? '').trim();
 const ROOM = (process.env.DRIVE_ROOM_URL ?? '').trim();
+/** What the page is told its API base is: an external proxy, else this host. */
+const API_BASE = TRAFFIC_API || '/api';
+const AZ511_KEYED = Boolean((process.env.AZ511_API_KEY ?? '').trim());
 
 const MIME = new Map(Object.entries({
   '.html': 'text/html; charset=utf-8',
@@ -76,7 +81,9 @@ const send = (res, status, type, body) => {
 const configScript = () => {
   const globals = {
     __THEDOREY_DRIVE_ASSETS__: '/api',
-    __THEDOREY_DRIVE_API__: TRAFFIC_API,
+    // This host serves the traffic shapes itself, so the base is its own `/api`
+    // — which is also where the favicon proxy lives.
+    __THEDOREY_DRIVE_API__: API_BASE,
     __THEDOREY_DRIVE_ROOM__: ROOM,
   };
   const lines = Object.entries(globals).map(
@@ -151,8 +158,33 @@ const server = createServer(async (request, response) => {
     return send(response, 200, 'application/json; charset=utf-8', JSON.stringify({
       ok: existsSync(join(DIST, 'index.html')),
       dist: DIST,
-      traffic: Boolean(TRAFFIC_API),
+      // "traffic" is whether a feed can ANSWER (a key or an external proxy),
+      // not whether the routes exist: with no key they exist and say so.
+      traffic: AZ511_KEYED || Boolean(TRAFFIC_API),
+      az511: AZ511_KEYED,
       room: Boolean(ROOM),
+    }));
+  }
+  if (pathname.startsWith('/api/az511/')) {
+    const kind = pathname.slice('/api/az511/'.length);
+    if (kind === 'status') {
+      return send(response, 200, 'application/json; charset=utf-8', JSON.stringify(az511Status()));
+    }
+    if (kind === 'events' || kind === 'signs' || kind === 'alerts') {
+      try {
+        const rows = await az511Feed(kind);
+        return send(response, 200, 'application/json; charset=utf-8', JSON.stringify(rows));
+      } catch (error) {
+        // The page draws `error` verbatim: a status and a sentence a person can
+        // act on, never a bare "failed".
+        const code = Number(error?.status) || 502;
+        return send(response, code, 'application/json; charset=utf-8', JSON.stringify({
+          error: String(error?.message ?? error),
+        }));
+      }
+    }
+    return send(response, 404, 'application/json; charset=utf-8', JSON.stringify({
+      error: `no AZ 511 feed named ${kind}`,
     }));
   }
   if (pathname === '/api/logo') {
@@ -174,7 +206,7 @@ const server = createServer(async (request, response) => {
 server.listen(PORT, HOST, () => {
   console.log(`drive host on http://${HOST}:${PORT}`);
   console.log(`  dist:    ${DIST}${existsSync(join(DIST, 'index.html')) ? '' : '  (NOT BUILT — npm run build in drive/)'}`);
-  console.log(`  traffic: ${TRAFFIC_API ? `proxied from ${TRAFFIC_API}` : 'not configured (the page says so)'}`);
+  console.log(`  traffic: ${TRAFFIC_API ? `proxied from ${TRAFFIC_API}` : AZ511_KEYED ? 'AZ 511 via AZ511_API_KEY' : 'no key — the page says the feed is not configured'}`);
   console.log(`  room:    ${ROOM || 'none'}`);
   console.log(`  logos:   /api/logo → ${LOGO_HOST}${LOGO_PATH}`);
 });

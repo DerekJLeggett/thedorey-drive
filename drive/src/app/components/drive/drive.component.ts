@@ -2673,7 +2673,10 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     } catch (error) {
       this.trafficLive.set(false);
       this.trafficNear.set({ incidents: 0, closures: 0, nearest: null });
-      this.trafficError.set(reasonText(error, 'the shell did not say why').slice(0, 80));
+      // The sentence is clipped where it is COMPOSED (`trafficCondition`'s
+      // note), so a long refusal is cut at a word boundary with its
+      // parentheses balanced rather than mid-word here.
+      this.trafficError.set(reasonText(error, 'the shell did not say why'));
     } finally {
       this.trafficBusy = false;
     }

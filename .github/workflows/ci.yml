@@ -1,0 +1,81 @@
+name: Standalone drive
+
+# This repository is the `standalone/` tree of TheDorey (published with
+# `git subtree push --prefix=standalone <remote> main`), so every path here is
+# relative to that directory — the vendored sources are committed and nothing
+# checks out the app.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  page:
+    name: Build the page and smoke the host
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: drive/package-lock.json
+
+      - name: Build
+        working-directory: drive
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Test the host
+        working-directory: host
+        run: npm test
+
+      - name: Smoke the host with NO traffic key
+        working-directory: host
+        env:
+          PORT: 8090
+          HOST: 127.0.0.1
+          DRIVE_DIST: ../drive/dist/drive/browser
+        run: |
+          node server.mjs > host.log 2>&1 &
+          for _ in $(seq 1 30); do
+            curl -fsS -o /dev/null http://127.0.0.1:8090/health && break
+            sleep 0.5
+          done
+          set -eux
+          curl -fsS http://127.0.0.1:8090/health | grep -q '"ok":true'
+          # The page learns its API base, which is this host's own /api.
+          curl -fsS http://127.0.0.1:8090/config.js | grep -q '"/api"'
+          # No key: the status says so, and the feeds refuse in words.
+          curl -fsS http://127.0.0.1:8090/api/az511/status | grep -q '"configured":false'
+          code=$(curl -s -o body.json -w '%{http_code}' http://127.0.0.1:8090/api/az511/events)
+          test "$code" = 503
+          grep -q '"error"' body.json
+          # The logo proxy is an allowlist, not an open proxy.
+          code=$(curl -s -o /dev/null -w '%{http_code}' \
+            'http://127.0.0.1:8090/api/logo?url=https%3A%2F%2Fexample.com%2F')
+          test "$code" = 403
+          # The page, a hashed bundle, the MapLibre worker and the SPA fallback.
+          curl -fsS -o /dev/null http://127.0.0.1:8090/
+          curl -fsS -o /dev/null http://127.0.0.1:8090/maplibre/maplibre-gl-worker.mjs
+          curl -fsS -o /dev/null http://127.0.0.1:8090/drive
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8090/nope.txt)
+          test "$code" = 404
+          cat host.log
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drive-page
+          path: drive/dist/drive/browser
+          retention-days: 14
+
+  image:
+    name: Build the image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: docker build
+        run: docker build -t drive:ci .

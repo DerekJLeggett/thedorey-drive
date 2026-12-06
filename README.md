@@ -53,8 +53,40 @@ answers three things besides files:
   legend would be a broken image on every page. The shell could fetch it itself;
   a page cannot.
 
-Environment: `PORT` (8090), `HOST` (127.0.0.1), `DRIVE_DIST`, `DRIVE_TRAFFIC_API`,
-`DRIVE_ROOM_URL`.
+Environment: `PORT` (8090), `HOST` (127.0.0.1), `DRIVE_DIST`, `AZ511_API_KEY`,
+`DRIVE_TRAFFIC_API`, `DRIVE_ROOM_URL`.
+
+`npm test` in `host/` runs the AZ 511 shaping tests (`node --test`, no
+dependencies, no network).
+
+### Traffic (AZ 511) is built in, when a key is set
+
+With `AZ511_API_KEY` in the environment the host reads Arizona DOT's API
+itself and serves the four reads the page asks for — `/api/az511/status`,
+`/events`, `/signs`, `/alerts` — shaping each row the way the desktop shell
+does (`az511.mjs` is a literal port of `src-tauri/src/az511.rs`: the same
+phrases count as a whole-road closure, a stamp is seconds → milliseconds, an
+event with no coordinate is dropped rather than pinned at 0,0). The key is a
+**query parameter** in that API, which is exactly why the browser must not
+hold it; here it never leaves the server, and no error message can print the
+address it lives in.
+
+Ten calls a minute is the allowance, so each feed is cached five minutes. A
+refusal answers a non-2xx with `{error: "…"}`, in the page's own shape.
+
+With no key the status route still answers `{configured: false, note: "…"}` and
+the page says the feed is not configured — which is true, and it never
+pretends the roads are clear.
+
+### Docker
+
+```bash
+docker build -t drive .
+docker run --rm -p 8090:8090 -e AZ511_API_KEY=… drive
+```
+
+The image is two stages: `drive/` is built, then copied into a slim image with
+`host/` only. Without the key, omit `-e`.
 
 ## What a host does NOT get for free
 
@@ -113,3 +145,9 @@ git subtree push --prefix=standalone <remote> main
 or copy `standalone/` into a fresh `git init` and push that. Either way the
 vendored sources travel, so the public repository builds on a machine that has
 never seen TheDorey.
+
+`.github/workflows/ci.yml` lives in this directory and is written for that
+layout: it builds `drive/`, runs `host/npm test`, starts the host with **no**
+key and asserts its contract (health, `/config.js`, a refusing feed, the logo
+allowlist, the worker, the SPA fallback and a 404), uploads the built page, and
+builds the Docker image. It never needs the app checkout.

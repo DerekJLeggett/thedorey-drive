@@ -5366,9 +5366,37 @@ function trafficSourceLine(input: TrafficInput, incidents: number, closures: num
   }
   // No key and a dead feed are different fixes, so they are different sentences.
   const why = input.error
-    ? `the live feed could not be read (${input.error})`
+    ? `the live feed could not be read (${clipSentence(input.error, 80)})`
     : 'no AZ 511 key, so no live incidents';
   return `estimated from ${clock} · ${why}`;
+}
+
+/**
+ * A shell sentence trimmed to fit a HUD line, cut at a WORD boundary.
+ *
+ * A refusal is routinely longer than the chip holding it (`AZ 511 refused the
+ * key (Invalid Key). Set a current developer key in AZ511_API_KEY and restart
+ * the host.`), and the plain `.slice(0, 80)` this replaced cut mid-word and
+ * left the opening parenthesis unclosed — which reads as a bug in the page
+ * rather than as a long answer from the shell. The FIRST sentence is kept
+ * whole whenever it fits, because that is the one that says what happened;
+ * the advice after it is the part worth losing.
+ */
+export function clipSentence(text: string, max: number): string {
+  const clean = text.trim().replace(/\s+/g, ' ');
+  if (!Number.isFinite(max) || max <= 1) return '';
+  if (clean.length <= max) return clean;
+  const end = clean.search(/[.!?](\s|$)/);
+  if (end >= 0 && end + 1 <= max) return clean.slice(0, end + 1);
+  const cut = clean.slice(0, max - 1);
+  const space = cut.lastIndexOf(' ');
+  // A cut that landed INSIDE a word backs up to the space; a single word too
+  // long for the chip has no boundary to find and keeps the cut.
+  const body = (space > 0 && cut.length > space + 1 ? cut.slice(0, space) : cut).replace(
+    /[\s(:,;.\-[{]+$/,
+    '',
+  );
+  return `${body}…`;
 }
 
 /** `5 PM`, from a 24-hour clock. */
