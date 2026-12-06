@@ -39,7 +39,7 @@ PORT=8090 DRIVE_DIST=../drive/dist/drive/browser node server.mjs
 
 It serves `INDEX`-less routes as the same page (every path is the drive), gives a
 hashed bundle an immutable cache header and everything else `no-cache`, and
-answers three things besides files:
+answers four things besides files:
 
 - `GET /health` → `{ok, dist, traffic, room}` — whether the build is there and
   what this host was configured with.
@@ -52,12 +52,16 @@ answers three things besides files:
   logged `…/s2/favicons… blocked by CORS policy` — so a brand logo in the inset
   legend would be a broken image on every page. The shell could fetch it itself;
   a page cannot.
+- `GET /room/status` → who is in the hosted room before joining it
+  (`{room, players, route, tick}`, no resume token). The socket itself is
+  `GET /room`, below.
 
 Environment: `PORT` (8090), `HOST` (127.0.0.1), `DRIVE_DIST`, `AZ511_API_KEY`,
-`DRIVE_TRAFFIC_API`, `DRIVE_ROOM_URL`.
+`DRIVE_TRAFFIC_API`, `DRIVE_ROOM_URL`, and `DRIVE_ROOM` (default on; `0` turns
+the hosted room off).
 
-`npm test` in `host/` runs the AZ 511 shaping tests (`node --test`, no
-dependencies, no network).
+`npm test` in `host/` runs the AZ 511 shaping, room-physics and WebSocket tests
+(`node --test`, no dependencies; the room cases open a loopback socket).
 
 ### Traffic (AZ 511) is built in, when a key is set
 
@@ -78,6 +82,36 @@ With no key the status route still answers `{configured: false, note: "…"}` an
 the page says the feed is not configured — which is true, and it never
 pretends the roads are clear.
 
+### A room is built in, unless you point at another
+
+`room.mjs` is a free-for-all **literal port of the desktop shell's
+`multiplayer.rs`**: the same speed integration (20 / -42 / -7 mph per second, a
+120 mph driving ceiling and 180 flying), the same arcade steering (3.2/s on,
+6/s centring, 58°/s of yaw easing with speed, up to 20° of slip), the same
+checkpoint laps (+3) and paintballs (60 m/s at 3°, 34 damage, a wreck worth 5,
+respawn after 3 s), and the same 15 s grace window that makes a reload a resume
+rather than a second car. It speaks the wire the page already does —
+`{kind:'join', name, resumeToken, route, mode}`, an input every 33 ms carrying
+`seq`, and `{kind:'hello', playerId, resumeToken, world}` then a `snapshot`
+every 50 ms — so the hosted page and the shell's room are one page.
+
+`websocket.mjs` is the RFC 6455 server half, written out because this host has
+no dependencies: masked client frames, the 16- and 64-bit length escapes,
+fragmentation, ping/pong, a close echo and a 1 MiB cap per message (a 400-point
+route is ~16 KB, so the cap is a fault guard rather than a limit anyone meets).
+
+- `GET /room` (websocket) is the room; `GET /room/status` is the lobby's plain
+  read, sorted by name.
+- The URL in `/config.js` is built **per request** from the `Host` header and
+  `x-forwarded-proto`, because the page's client asks `/status` on the same
+  origin it was served from: `ws://…/room` locally, `wss://…/room` behind TLS.
+  This process speaks http, so terminate TLS in front of it and forward the
+  scheme.
+- `DRIVE_ROOM_URL` names an external room and this host starts none (two rooms
+  on one page is a lobby that reads one and joins the other); `DRIVE_ROOM=0`
+  switches the hosted room off.
+- Nothing is persisted: a restart is an empty room, exactly as the shell's is.
+
 ### Docker
 
 ```bash
@@ -88,14 +122,21 @@ docker run --rm -p 8090:8090 -e AZ511_API_KEY=… drive
 The image is two stages: `drive/` is built, then copied into a slim image with
 `host/` only. Without the key, omit `-e`.
 
-## What a host does NOT get for free
+CI publishes it to GHCR on every push to `main` once the page and the host pass
+— `ghcr.io/derekjleggett/thedorey-drive:latest` and a `sha-…` tag per commit —
+so the same run can be:
 
-**Traffic (AZ 511).** The page draws cameras, road-weather stations, message
-signs and closures when a key-holding proxy answers. This host has none: the
-feed needs an Arizona DOT developer key, and the page reads rows already SHAPED
-by the desktop shell — cameras paired with weather stations by `source_id`,
-events with the shell's own closure verdict. A proxy that wants to serve them
-sets `DRIVE_TRAFFIC_API` and implements four routes:
+```bash
+docker run --rm -p 8090:8090 -e AZ511_API_KEY=… \
+  ghcr.io/derekjleggett/thedorey-drive:latest
+```
+
+## Serving traffic from your own proxy instead
+
+Traffic is built in when `AZ511_API_KEY` is set. An organisation that already
+runs a proxy, or serves a shaped feed from somewhere else, sets
+`DRIVE_TRAFFIC_API` and the page reads THAT base instead; it must answer four
+routes:
 
 ```
 GET {DRIVE_TRAFFIC_API}/status  → {configured, source, note}
@@ -105,18 +146,17 @@ GET {DRIVE_TRAFFIC_API}/alerts  → Az511Alert[]
 ```
 
 A refusal may answer a non-2xx with `{error: "…"}`, and that sentence is what
-the page shows — never a bare "failed". Without a base the drive says the feed
-is not configured, which is true; the shapes are in
+the page shows — never a bare "failed". With neither a key nor a base the drive
+says the feed is not configured, which is true; the shapes are in
 `drive/src/app/models/az511.model.ts`.
 
-**Multiplayer.** The room is the desktop shell's (`multiplayer.rs`): it owns the
-car physics and refuses every peer that is not on the local network. A public
-room is a different service with its own authority and auth, so it is not
-implemented here — and the page knows: `__THEDOREY_DRIVE_ROOM__` unset means it
-never guesses a room at the host's origin (`roomAtOrigin`), so a public page
-does not log a refused connection on every visit. Setting `DRIVE_ROOM_URL` to a
-`wss://` room that speaks the shell's protocol is the seam; nothing here is
-required to provide one.
+**And a room is this host's own unless you point at another.** `DRIVE_ROOM_URL`
+names a `wss://` room that speaks the protocol above and this host then starts
+none; `DRIVE_ROOM=0` turns the hosted one off. With neither, the page is told
+its host did not configure a room and says so — an empty
+`__THEDOREY_DRIVE_ROOM__` means it never guesses `ws://<its own origin>:8782`,
+because that fallback is right for the desktop shell and a refused connection
+on every visit for a static host.
 
 ## What it fetches itself, and why that is allowed
 

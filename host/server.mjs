@@ -2,7 +2,7 @@
 /**
  * The public host for `standalone/drive`.
  *
- * It does three things and deliberately nothing else:
+ * It does four things and deliberately nothing else:
  *
  * 1. serves the built page (with a SPA fallback and honest MIME types),
  * 2. answers `/config.js`, which is where the page learns what its host has,
@@ -10,9 +10,10 @@
  *    brand logo from Google's favicon service, which refuses a browser's
  *    cross-origin `fetch` (measured 2026-12-06: the first roam from a browser
  *    logged `…/s2/favicons… blocked by CORS policy`). Never an open proxy —
- *    the URL is reduced to a host and a path that are compared, not trusted.
+ *    the URL is reduced to a host and a path that are compared, not trusted,
+ * 4. runs a room, because the desktop shell's is LAN-only (see below).
  *
- * What it does NOT do, on purpose:
+ * The two optional halves:
  *
  * - No AZ 511 traffic UNLESS a key is set. The feed needs a developer key, so
  *   it is read HERE and shaped by `az511.mjs` (a port of the shell's rules);
@@ -21,18 +22,23 @@
  *   sentence naming where keys come from. `DRIVE_TRAFFIC_API` points the page
  *   at a DIFFERENT base instead (an external proxy), which is why the routes
  *   below are documented rather than required:
- * - No room. The multiplayer room is the desktop shell's (`multiplayer.rs`),
- *   it owns the physics, and it refuses every peer that is not on the local
- *   network — so a public room is a different service, not this file.
  *
  *   GET  {DRIVE_TRAFFIC_API}/status  → {configured, source, note}
  *   GET  {DRIVE_TRAFFIC_API}/events  → Az511TrafficEvent[]
  *   GET  {DRIVE_TRAFFIC_API}/signs   → Az511MessageSign[]
  *   GET  {DRIVE_TRAFFIC_API}/alerts  → Az511Alert[]
  *
+ * - And a ROOM, because the desktop shell's is LAN-only and a public page has
+ *   no shell behind it. `room.mjs` is the free-for-all ported with the same
+ *   physics and the same wire as `multiplayer.rs`; this file mounts it at
+ *   `/room` (websocket) and `/room/status` (the lobby's plain read), and
+ *   `DRIVE_ROOM_URL` names an external room instead. Without it the page draws
+ *   its drive and says its host did not configure a room.
+ *
  * Usage:  node server.mjs   (PORT=8090 HOST=0.0.0.0 node server.mjs)
  */
 import { feed as az511Feed, status as az511Status } from './az511.mjs';
+import { RoomHub, attachRoom } from './room.mjs';
 import { createReadStream, existsSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname, join, normalize, resolve, sep } from 'node:path';
@@ -47,6 +53,16 @@ const ROOM = (process.env.DRIVE_ROOM_URL ?? '').trim();
 /** What the page is told its API base is: an external proxy, else this host. */
 const API_BASE = TRAFFIC_API || '/api';
 const AZ511_KEYED = Boolean((process.env.AZ511_API_KEY ?? '').trim());
+/**
+ * The room this host runs itself, unless one is configured elsewhere.
+ *
+ * `DRIVE_ROOM_URL` names an EXTERNAL room (a service with its own authority),
+ * and then this host starts none — two rooms on one page is a lobby that reads
+ * one and joins the other. `DRIVE_ROOM=0` switches the hosted room off without
+ * naming a replacement, which is a host that draws a drive and no lobby.
+ */
+const ROOM_ENABLED = String(process.env.DRIVE_ROOM ?? '1') !== '0';
+const ROOM_HUB = ROOM_ENABLED && !ROOM ? new RoomHub() : null;
 
 const MIME = new Map(Object.entries({
   '.html': 'text/html; charset=utf-8',
@@ -78,13 +94,37 @@ const send = (res, status, type, body) => {
   res.end(body);
 };
 
-const configScript = () => {
+/**
+ * The room URL, built per request because it carries the host the page was
+ * served from (a preview deployment, a proxy, an https origin all differ).
+ *
+ * The page's client swaps `ws` → `http` and asks `/status` on the same origin,
+ * so the URL must be `ws(s)://<the host that served this page>/room` — never a
+ * configured internal address the browser cannot reach.
+ */
+const roomUrlFor = (request) => {
+  if (ROOM) {
+    return ROOM;
+  }
+  if (!ROOM_HUB) {
+    return '';
+  }
+  const host = request.headers.host ?? `${HOST}:${PORT}`;
+  const forwarded = String(request.headers['x-forwarded-proto'] ?? '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const secure = forwarded ? forwarded === 'https' : Boolean(request.socket.encrypted);
+  return `${secure ? 'wss' : 'ws'}://${host}/room`;
+};
+
+const configScript = (roomUrl) => {
   const globals = {
     __THEDOREY_DRIVE_ASSETS__: '/api',
     // This host serves the traffic shapes itself, so the base is its own `/api`
     // — which is also where the favicon proxy lives.
     __THEDOREY_DRIVE_API__: API_BASE,
-    __THEDOREY_DRIVE_ROOM__: ROOM,
+    __THEDOREY_DRIVE_ROOM__: roomUrl,
   };
   const lines = Object.entries(globals).map(
     ([name, value]) => `window.${name} = ${JSON.stringify(value)};`,
@@ -152,7 +192,11 @@ const server = createServer(async (request, response) => {
   const pathname = decodeURIComponent(url.pathname);
 
   if (pathname === '/config.js') {
-    return send(response, 200, 'text/javascript; charset=utf-8', configScript());
+    return send(response, 200, 'text/javascript; charset=utf-8', configScript(roomUrlFor(request)));
+  }
+  // The lobby's read: who is in the room before joining it. Never a socket.
+  if (pathname === '/room/status' && ROOM_HUB) {
+    return send(response, 200, 'application/json; charset=utf-8', ROOM_HUB.statusJson());
   }
   if (pathname === '/health') {
     return send(response, 200, 'application/json; charset=utf-8', JSON.stringify({
@@ -162,7 +206,7 @@ const server = createServer(async (request, response) => {
       // not whether the routes exist: with no key they exist and say so.
       traffic: AZ511_KEYED || Boolean(TRAFFIC_API),
       az511: AZ511_KEYED,
-      room: Boolean(ROOM),
+      room: Boolean(ROOM || ROOM_HUB),
     }));
   }
   if (pathname.startsWith('/api/az511/')) {
@@ -203,10 +247,16 @@ const server = createServer(async (request, response) => {
   send(response, 404, 'text/plain; charset=utf-8', 'not found');
 });
 
+if (ROOM_HUB) {
+  attachRoom(server, ROOM_HUB);
+}
+
 server.listen(PORT, HOST, () => {
   console.log(`drive host on http://${HOST}:${PORT}`);
   console.log(`  dist:    ${DIST}${existsSync(join(DIST, 'index.html')) ? '' : '  (NOT BUILT — npm run build in drive/)'}`);
   console.log(`  traffic: ${TRAFFIC_API ? `proxied from ${TRAFFIC_API}` : AZ511_KEYED ? 'AZ 511 via AZ511_API_KEY' : 'no key — the page says the feed is not configured'}`);
-  console.log(`  room:    ${ROOM || 'none'}`);
+  console.log(
+    `  room:    ${ROOM || (ROOM_HUB ? `ws://${HOST}:${PORT}/room (this host)` : 'off')}`,
+  );
   console.log(`  logos:   /api/logo → ${LOGO_HOST}${LOGO_PATH}`);
 });
