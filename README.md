@@ -283,12 +283,29 @@ the certificate.
 
 `/etc/drive/drive.env` holds `HOST` and `PORT` — the two lines the script owns
 and leaves alone on every later deploy — and is where a key turns the traffic
-feed on without editing the unit:
+feed on. The deploy can carry it, which is one command instead of three:
+
+```bash
+AZ511_API_KEY=… node deploy.mjs      # written 0600, never printed, never in a URL
+```
+
+It ends up in `/etc/drive/drive.env`, so editing that file directly works too:
 
 ```bash
 echo 'AZ511_API_KEY=…' | sudo tee -a /etc/drive/drive.env
 sudo systemctl restart drive
 ```
+
+Either way the deployed check asks `/api/az511/status` for `configured: true`,
+reads the feed once, says so loudly if AZ 511 refuses the key, and fails the
+deploy if the key ever appears in a response.
+
+Every push to `main` deploys itself: the `deploy` job runs this same script once
+the page and host tests pass. It needs `DEPLOY_SSH_KEY` as a repository secret
+(the private key that can log in as `DEPLOY_USER`), and `DEPLOY_HOST`,
+`DEPLOY_USER` and `SITE_ADDRESS` as repository variables. Without the secret the
+job reports a notice and skips, because not being able to deploy is not a
+failed test.
 
 ## Serving traffic from your own proxy instead
 

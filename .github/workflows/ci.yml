@@ -133,6 +133,52 @@ jobs:
           path: drive/dist/drive/browser
           retention-days: 14
 
+  deploy:
+    name: Deploy to the box
+    # A deploy is a push to main that already passed the page and its host, and
+    # it is the SAME script a person runs by hand — so what CI proves is what
+    # was checked: build, ship, install, then the deployed host's own contract.
+    #
+    # Without DEPLOY_SSH_KEY (a fork, or a repository that has not set it up)
+    # this is a SKIP with a notice, never a red build: not being able to deploy
+    # is not a failed test. DEPLOY_HOST, DEPLOY_USER and SITE_ADDRESS are
+    # repository VARIABLES; the key is the only secret.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: page
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: drive/package-lock.json
+
+      - name: Install the page's dependencies
+        working-directory: drive
+        run: npm ci --no-audit --no-fund
+
+      - name: Deploy
+        env:
+          DEPLOY_KEY: ${{ runner.temp }}/deploy_key
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST || '44.236.92.101' }}
+          DEPLOY_USER: ${{ vars.DEPLOY_USER || 'admin' }}
+          SITE_ADDRESS: ${{ vars.SITE_ADDRESS }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          if [ -z "${DEPLOY_SSH_KEY:-}" ]; then
+            echo "::notice title=Deploy::DEPLOY_SSH_KEY is not set — this push was not deployed."
+            exit 0
+          fi
+          install -m 600 /dev/null "$DEPLOY_KEY"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$DEPLOY_KEY"
+          ssh-keyscan -H "$DEPLOY_HOST" >> "$HOME/.ssh/known_hosts" 2>/dev/null || true
+          node deploy.mjs
+
   image:
     name: Build the image
     runs-on: ubuntu-latest

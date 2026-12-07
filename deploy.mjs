@@ -21,6 +21,7 @@
  *   DEPLOY_KEY    (~/.ssh/LightsailDefaultKey-us-west-2.pem)
  *   DEPLOY_ROOT   (/opt/drive)
  *   SITE_ADDRESS  (unset)  a name that resolves here; turns on TLS via Caddy
+ *   AZ511_API_KEY (unset)  the traffic key, written to /etc/drive/drive.env
  *   SKIP_BUILD    (unset)  ship drive/dist as it is
  *   DEPLOY_DRY    (unset)  print the plan and run nothing
  */
@@ -40,6 +41,7 @@ const config = {
   port: setting('DEPLOY_PORT', '22'),
   root: setting('DEPLOY_ROOT', '/opt/drive'),
   site: setting('SITE_ADDRESS'),
+  az511: setting('AZ511_API_KEY'),
   skipBuild: setting('SKIP_BUILD') !== '',
   dry: setting('DEPLOY_DRY') !== '',
 };
@@ -67,6 +69,11 @@ if (!HOSTNAME.test(config.user)) fail(`DEPLOY_USER "${config.user}" is not a use
 if (!/^[0-9]+$/.test(config.port)) fail(`DEPLOY_PORT "${config.port}" is not a port`);
 if (!PATH_ON_BOX.test(config.root) || config.root.length < 2) fail(`DEPLOY_ROOT "${config.root}" is not an absolute path`);
 if (config.site && !SITE.test(config.site)) fail(`SITE_ADDRESS "${config.site}" is not a host name`);
+// A key is written into a shell assignment and into an env file, so it has to be
+// a key — no quotes, newlines or shell words.
+if (config.az511 && !/^[A-Za-z0-9._~-]{8,200}$/.test(config.az511)) {
+  fail('AZ511_API_KEY is not a key: letters, digits, dot, underscore, tilde and dash only');
+}
 if (!existsSync(config.key)) fail(`no ssh key at ${config.key} — set DEPLOY_KEY`);
 
 /** Every command, or its printed form when DEPLOY_DRY is set. */
@@ -126,7 +133,10 @@ run('scp', [...scpOptions, archive.replace(/\\/g, '/'), `${target}:/tmp/drive-de
 
 // 4. Install on the box. `ROOT` and `SITE` arrive as environment, so the script
 //    below contains no interpolation and every shell dollar is its own.
+// The traffic key travels in this script — over ssh's encrypted stdin — and not
+// in the ssh command line, where `ps` on either end could read it.
 const remote = `
+AZ511_KEY='${config.az511}'
 set -euo pipefail
 cd /tmp
 
@@ -166,6 +176,14 @@ sudo touch /etc/drive/drive.env
 sudo chmod 600 /etc/drive/drive.env
 sudo sed -i '/^HOST=/d;/^PORT=/d' /etc/drive/drive.env
 printf 'HOST=%s\\nPORT=%s\\n' "$bind_host" "$bind_port" | sudo tee -a /etc/drive/drive.env >/dev/null
+
+# The key is only ever written, never printed, and only when one was given:
+# an operator may have set it on the box already.
+if [ -n "$AZ511_KEY" ]; then
+  sudo sed -i '/^AZ511_API_KEY=/d' /etc/drive/drive.env
+  printf 'AZ511_API_KEY=%s\\n' "$AZ511_KEY" | sudo tee -a /etc/drive/drive.env >/dev/null
+  echo "deploy: traffic key set in /etc/drive/drive.env (not printed)"
+fi
 
 # Port 80 has one owner at a time, and it changes hands here: with no site the
 # host takes it back from Caddy BEFORE it starts, and with a site Caddy asks for
@@ -228,6 +246,23 @@ curl -fsS -o /dev/null http://127.0.0.1:$bind_port/
 curl -fsS -o /dev/null http://127.0.0.1:$bind_port/maplibre/maplibre-gl-worker.mjs
 test "$(curl --path-as-is -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$bind_port//)" = 400
 test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$bind_port/nope.txt)" = 404
+
+if [ -n "$AZ511_KEY" ]; then
+  curl -fsS http://127.0.0.1:$bind_port/api/az511/status | grep -q '"configured":true'
+  code=$(curl -s -o /tmp/az511-check.json -w '%{http_code}' http://127.0.0.1:$bind_port/api/az511/events)
+  if [ "$code" = 200 ]; then
+    echo "deploy: AZ 511 answered the feed"
+  else
+    # A refused key is the key's problem, not the deploy's — but it is said
+    # loudly, because a page whose traffic chip is broken should not look green.
+    echo "deploy: WARNING AZ 511 answered $code — $(head -c 200 /tmp/az511-check.json)"
+  fi
+  if grep -qF "$AZ511_KEY" /tmp/az511-check.json; then
+    echo "deploy: the traffic key leaked into a response" >&2
+    exit 1
+  fi
+  rm -f /tmp/az511-check.json
+fi
 
 if [ -n "$SITE" ]; then
   # The certificate may take a few seconds on a first deploy; the loop is the
