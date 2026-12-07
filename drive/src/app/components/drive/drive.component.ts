@@ -1280,6 +1280,14 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
    */
   readonly planeModels = signal(0);
   /**
+   * The attitude actually drawn on each plane, as `name:pitch:roll`.
+   *
+   * `data-flight` carries this page's own attitude only, and "the other flier
+   * banks" is a claim a screenshot of two model planes cannot settle. This line
+   * lets a probe see the room's roll reach the draw.
+   */
+  readonly planeAttitudes = signal('');
+  /**
    * The room's foe, when it is aloft, as the room describes it.
    *
    * Read off `players` and not off the 3D layer, so the boss bar and its
@@ -1318,7 +1326,40 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   );
   /** The aircraft's height, smoothed from the room's own poses. */
   readonly flightAltitude = signal(0);
-  readonly flightText = computed(() => flightAltitudeLine(this.flightAltitude()));
+  /** Nose attitude, degrees, straight from the room's own row for this player. */
+  readonly flightPitch = computed(() => {
+    const pitch = this.multiplayer.self()?.pitch ?? 0;
+    return Number.isFinite(pitch) ? pitch : 0;
+  });
+  /**
+   * How far this page's own plane is banked, straight from the room's row.
+   *
+   * The bank used to be derived here from the steering REQUEST, because the
+   * room's wheel never came back. It does now (`roll`), which is the same answer
+   * for this plane and an answer at all for everyone else's.
+   */
+  readonly flightBank = computed(() => {
+    const roll = this.multiplayer.self()?.roll ?? 0;
+    return Number.isFinite(roll) ? roll : 0;
+  });
+  readonly flightText = computed(() => {
+    const line = flightAltitudeLine(this.flightAltitude());
+    const nose = Math.round(this.flightPitch());
+    return nose === 0 ? line : `${line} · nose ${nose > 0 ? '+' : ''}${nose}°`;
+  });
+  /**
+   * The flier's whole attitude on the HUD as `pitch/altitude/bank`.
+   *
+   * The three numbers on one attribute for the same reason `data-slip` and
+   * `data-extrusions` exist: "the nose key does nothing" is a question a probe
+   * can answer from the DOM, and a screenshot cannot.
+   */
+  readonly flightFrame = computed(() => {
+    if (!this.roomFlying()) {
+      return '';
+    }
+    return `${this.flightPitch().toFixed(1)}/${Math.round(this.flightAltitude())}/${this.flightBank().toFixed(0)}`;
+  });
   readonly fire = signal(false);
   /** The last paint this player put on another car, for a second and a half. */
   readonly paintHit = signal<string | null>(null);
@@ -6148,7 +6189,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     // Down move. Both are a zoom-out and a tip toward a plan view, never a
     // camera placed at an altitude (see the note below).
     const view = this.roomFlying()
-      ? flightCameraView(this.flightAltitude(), stage)
+      ? flightCameraView(this.flightAltitude(), stage, this.flightPitch())
       : cityCameraView('hood', this.altitude(), stage);
     // What this frame actually aimed at, on the HUD beside the pose: "the map
     // zoomed out on its own" is answered by a number instead of a probe (bench
@@ -6834,6 +6875,16 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     // The HUD carries what is really drawn, so a live probe can tell a plane
     // MODEL from a flier's flat dot (`data-plane-models`).
     this.planeModels.set(this.vehicle3d.planes.length);
+    this.planeAttitudes.set(
+      this.vehicle3d.planes
+        .map(
+          (plane) =>
+            `${plane.name.replace(/\s+/g, '_')}:${Math.round(plane.pitch ?? 0)}:${Math.round(
+              plane.roll ?? 0,
+            )}`,
+        )
+        .join(' '),
+    );
   }
 
   /** Hand the road's traffic to the custom layer, beside the room's players. */
@@ -7248,6 +7299,12 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
             // sea level, so the ground under the plane is added here.
             altitudeMetres:
               this.groundHeight(plane.lat, plane.lon) + Math.max(0, plane.altitude),
+            // The room's trim and bank, drawn: a plane that climbs without
+            // changing its attitude is a lift with wings, and one that turns
+            // level is a car in the sky. Both come from the room's own wheel
+            // and nose, so every flier on screen is angled the way it flies.
+            pitchDeg: plane.pitch ?? 0,
+            rollDeg: plane.roll ?? 0,
           }),
         );
         gl.drawElements(gl.TRIANGLES, state.planeCount, gl.UNSIGNED_SHORT, 0);

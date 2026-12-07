@@ -3,26 +3,33 @@ import test from 'node:test';
 
 import {
   AIM_CONE_DEG,
+  CAR_CLEAR_M,
+  FLY_BANK_DEG,
   FLY_MAX_ALT_M,
+  FLY_MIN_ALT_M,
+  FLY_PITCH_DEG,
   FLY_START_ALT_M,
   MAX_PLAYERS,
   MAX_SPEED_MPH,
   RoomHub,
   applyInput,
+  bankOf,
   bearingTo,
   checkpointIndices,
   cleanName,
-  climbToward,
+  climbFromPitch,
   createRoom,
   enter,
   interceptSeconds,
   integrateTo,
+  metresBetween,
   modeOf,
   offset,
   snapshot,
   statusBody,
   stepRoom,
   steerToward,
+  trimPitch,
   validRoute,
   yawShare,
 } from '../room.mjs';
@@ -63,11 +70,72 @@ test('the wheel winds on slower than it centres, and nothing turns standing stil
   assert.ok(yawShare(50) > 0);
 });
 
-test('a climb is pedal-free, clamped, and a car never leaves the road', () => {
-  assert.equal(climbToward(FLY_START_ALT_M, true, false, 1), FLY_START_ALT_M + 24);
-  assert.equal(climbToward(FLY_MAX_ALT_M, true, false, 1), FLY_MAX_ALT_M);
-  assert.equal(climbToward(13, false, true, 1), 12);
-  assert.equal(climbToward(FLY_START_ALT_M, false, false, 1), FLY_START_ALT_M);
+test('a flier trims its nose, and the nose is what climbs', () => {
+  // A held Up trims to the full 18° inside a second, and a release HOLDS it.
+  assert.equal(trimPitch(0, true, false, 1), FLY_PITCH_DEG);
+  assert.equal(trimPitch(0, false, true, 1), -FLY_PITCH_DEG);
+  assert.equal(trimPitch(5, false, false, 1), 5, 'a released trim stays where it is put');
+
+  // sin(18°) × 80 m/s ≈ 24.7 m/s: the old flat climb rate, earned by attitude.
+  const climbed = climbFromPitch(FLY_START_ALT_M, FLY_PITCH_DEG, 80, 1);
+  assert.ok(Math.abs(climbed - (FLY_START_ALT_M + 24.72)) < 0.1, `climbed to ${climbed}`);
+  assert.equal(climbFromPitch(FLY_START_ALT_M, 0, 80, 1), FLY_START_ALT_M, 'level holds');
+  assert.equal(climbFromPitch(FLY_MAX_ALT_M, FLY_PITCH_DEG, 80, 1), FLY_MAX_ALT_M);
+  assert.equal(climbFromPitch(FLY_MIN_ALT_M, -FLY_PITCH_DEG, 80, 1), FLY_MIN_ALT_M);
+  // A stalled plane still answers its nose, slowly: the floor is 12 m/s.
+  const stalled = climbFromPitch(FLY_START_ALT_M, FLY_PITCH_DEG, 0, 1);
+  assert.ok(Math.abs(stalled - (FLY_START_ALT_M + 3.71)) < 0.1, `stalled climb ${stalled}`);
+});
+
+test('a car cannot be driven through another car, but can leave the grid', () => {
+  const room = createRoom();
+  // The blocker sits ~28 m EAST of the driver, i.e. straight down its bearing.
+  const blocker = seat(room, 'Blocker', 33.45, -112.0697, 90);
+  const driver = seat(room, 'Driver', 33.45, -112.07, 90);
+  applyInput(room, driver.id, { kind: 'input', throttle: true, seq: 1 }, 1_000);
+  for (let step = 0; step < 80; step += 1) {
+    stepRoom(room, 1_000);
+  }
+  const a = room.players.get(driver.id).player;
+  const b = room.players.get(blocker.id).player;
+  const gap = metresBetween(a.lat, a.lon, b.lat, b.lon);
+  assert.ok(gap >= CAR_CLEAR_M - 0.5, `drove to ${gap.toFixed(2)} m of the other car`);
+  assert.ok(gap < 60, 'and it actually drove at it rather than sitting still');
+
+  // Two cars on the same seat must still be able to separate.
+  const grid = createRoom();
+  const one = seat(grid, 'One', 33.45, -112.07, 90);
+  const two = seat(grid, 'Two', 33.45, -112.07, 90);
+  applyInput(grid, one.id, { kind: 'input', throttle: true, seq: 1 }, 1_000);
+  for (let step = 0; step < 20; step += 1) {
+    stepRoom(grid, 1_000);
+  }
+  const moved = metresBetween(
+    grid.players.get(one.id).player.lat,
+    grid.players.get(one.id).player.lon,
+    grid.players.get(two.id).player.lat,
+    grid.players.get(two.id).player.lon,
+  );
+  assert.ok(moved > 1, `the parked pair stayed ${moved.toFixed(2)} m apart`);
+});
+
+test('a flier banks with its turn, and the room publishes it', () => {
+  assert.equal(bankOf(0, 80), 0);
+  assert.equal(bankOf(1, 80), FLY_BANK_DEG);
+  assert.equal(bankOf(-1, 80), -FLY_BANK_DEG);
+  assert.ok(Math.abs(bankOf(1, 20)) < FLY_BANK_DEG, 'a slow plane barely banks');
+
+  // Held full right, the roll reaches the SNAPSHOT: this row is what lets every
+  // other page draw the bank instead of a level plane turning sideways.
+  const room = createRoom();
+  const flier = seat(room, 'Flier', 33.45, -112.07, 90, 'fly');
+  applyInput(room, flier.id, { kind: 'input', throttle: true, steering: 1, seq: 1 }, 1_000);
+  for (let step = 0; step < 40; step += 1) {
+    stepRoom(room, 1_000);
+  }
+  const row = snapshot(room).players.find((player) => player.id === flier.id);
+  assert.ok(row.roll > 5, `rolled ${row.roll}`);
+  assert.ok(Math.abs(row.roll) <= FLY_BANK_DEG, `rolled ${row.roll}`);
 });
 
 test('metres and bearings use the same local frame as the room', () => {

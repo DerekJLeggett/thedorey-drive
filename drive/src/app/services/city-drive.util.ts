@@ -304,15 +304,40 @@ export const FLIGHT = {
   pitchDrop: 40,
   /** Never past this, or a plane stops looking along its own street. */
   minPitch: 40,
+  /**
+   * Degrees of camera tilt bought per degree of nose-up attitude.
+   *
+   * This is the cockpit read. MapLibre measures its own pitch from straight
+   * down, so looking UP is a BIGGER number: at 1.0 the aim rises exactly as far
+   * as the nose does and the ground falls away under it, instead of the map
+   * tipping DOWN as the nose comes up, which read as a tilted map rather than an
+   * attitude.
+   */
+  pitchPerDegree: 1,
+  /** The horizon is as far as this camera looks; past it is sky a map cannot draw. */
+  maxPitch: 80,
 } as const;
 
-/** The camera for an aircraft at `altitudeM`, aimed down the road it flies over. */
-export function flightCameraView(altitudeM: number, stagePx = 0): CityCamera {
+/**
+ * The camera for an aircraft at `altitudeM`, aimed down the road it flies over.
+ *
+ * `pitchDeg` is the AEROPLANE's nose attitude: the frame tips with the nose, so
+ * a climb looks like a climb. It is clamped at `minPitch` like the climb itself,
+ * because a camera past the horizon is a sky the map cannot draw.
+ */
+export function flightCameraView(altitudeM: number, stagePx = 0, pitchDeg = 0): CityCamera {
   const safe = clamp(Number.isFinite(altitudeM) ? altitudeM : 0, 0, FLIGHT.maxM);
   const share = Math.sqrt(safe / FLIGHT.maxM);
+  const nose = Number.isFinite(pitchDeg) ? pitchDeg : 0;
   return {
     zoom: eyeZoom(stagePx, CITY_HOOD.pitch) - FLIGHT.zoomOut * share,
-    pitch: Math.max(FLIGHT.minPitch, CITY_HOOD.pitch - FLIGHT.pitchDrop * share),
+    // The nose is the instrument for the camera too: up tilts the aim toward the
+    // horizon, down tips it back over the road, clamped at both ends.
+    pitch: clamp(
+      CITY_HOOD.pitch - FLIGHT.pitchDrop * share + nose * FLIGHT.pitchPerDegree,
+      FLIGHT.minPitch,
+      FLIGHT.maxPitch,
+    ),
     lookAheadM: CITY_HOOD.lookAheadM,
   };
 }

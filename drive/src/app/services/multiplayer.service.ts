@@ -32,6 +32,20 @@ export interface MultiplayerPlayer {
   mode: MultiplayerMode;
   /** Metres above the street; always 0 for a car. */
   altitude: number;
+  /**
+   * Nose attitude in degrees, positive climbing; 0 for a car and for level
+   * flight. The room trims it from Up/Down and sends it with the pose, so the
+   * plane a page draws is angled the way the room says it is flying.
+   */
+  pitch?: number;
+  /**
+   * Bank in degrees, positive right, as the ROOM holds it.
+   *
+   * The room owns the turn, so it owns the roll: publishing it is what lets one
+   * page draw another flier banked instead of every plane but your own turning
+   * flat.
+   */
+  roll?: number;
   health: number;
   score: number;
   lap: number;

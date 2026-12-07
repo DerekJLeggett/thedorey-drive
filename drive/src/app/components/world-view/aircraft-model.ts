@@ -201,6 +201,23 @@ export function mat4RotationY(radians: number): Mat4 {
 }
 
 /**
+ * Pitch about the model's lateral axis: positive lifts the nose.
+ *
+ * For a model whose forward axis is +y and whose up is +z, a positive rotation
+ * about x takes +y toward +z, which is a nose-up attitude.
+ */
+export function mat4RotationX(radians: number): Mat4 {
+  const out = mat4Identity();
+  const cos = Math.cos(radians);
+  const sin = Math.sin(radians);
+  out[5] = cos;
+  out[6] = sin;
+  out[9] = -sin;
+  out[10] = cos;
+  return out;
+}
+
+/**
  * Heading about the up axis. Positive is clockwise from above, which is how a
  * track is reported: 0° keeps the nose at -y (north) and 90° points it at +x
  * (east).
@@ -249,6 +266,16 @@ export interface AircraftPlacement {
   headingDeg: number;
   /** The model's own wingspan in metres, which is what `aircraftSpanMetres` prices. */
   spanMetres: number;
+  /**
+   * Nose attitude in degrees: positive lifts the nose.
+   *
+   * A flier's altitude used to be the only thing that changed, so a plane
+   * climbed like a lift — level deck, rising. This is the attitude that makes a
+   * climb read as a climb even when the model is a rectangle on a blue sky.
+   */
+  pitchDeg?: number;
+  /** Bank in degrees: positive is a right bank (the right wing goes down). */
+  rollDeg?: number;
 }
 
 /**
@@ -261,14 +288,22 @@ export interface AircraftPlacement {
 export function aircraftModelMatrix(placement: AircraftPlacement): Mat4 {
   const units = mercatorUnitsPerMetre(placement.lat);
   const scale = Math.max(0.01, placement.spanMetres) * units;
+  const pitch = ((placement.pitchDeg ?? 0) * Math.PI) / 180;
+  // Bank is NEGATED: a positive roll about the model's forward axis lifts the
+  // right wing, and a right bank is the other one down.
+  const bank = (-(placement.rollDeg ?? 0) * Math.PI) / 180;
+  let body = mat4Multiply(mat4RotationY(bank), mat4RotationX(pitch));
   return mat4Multiply(
     mat4Multiply(
-      mat4Translation(
-        mercatorX(placement.lon),
-        mercatorY(placement.lat),
-        Math.max(0, placement.altitudeMetres) * units,
+      mat4Multiply(
+        mat4Translation(
+          mercatorX(placement.lon),
+          mercatorY(placement.lat),
+          Math.max(0, placement.altitudeMetres) * units,
+        ),
+        mat4RotationZ((placement.headingDeg * Math.PI) / 180),
       ),
-      mat4RotationZ((placement.headingDeg * Math.PI) / 180),
+      body,
     ),
     mat4Scale(scale),
   );

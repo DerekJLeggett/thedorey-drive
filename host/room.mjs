@@ -67,7 +67,54 @@ export const FLY_MAX_SPEED_MPH = 180;
 export const FLY_START_ALT_M = 70;
 export const FLY_MIN_ALT_M = 12;
 export const FLY_MAX_ALT_M = 300;
-export const CLIMB_MPS = 24;
+/**
+ * How steep a flier's nose may be trimmed, in degrees either way.
+ *
+ * 18° is a real climb attitude and it prices the climb rate off the AIRSPEED —
+ * at the room's 180 mph ceiling it lifts ~25 m/s, which is the old binary climb
+ * rate (`CLIMB_MPS = 24`) reached honestly instead of granted outright.
+ */
+export const FLY_PITCH_DEG = 18;
+/** Degrees of trim per second: a full nose-up takes about half a second. */
+export const FLY_PITCH_RATE_DEG = 34;
+/**
+ * The airspeed a climb is priced at, in m/s, when the plane is slower than this.
+ *
+ * A plane that has to reach 30 mph before its nose does anything reads as a
+ * broken control on the ground, so the wing's lift is given a floor. It is not
+ * free altitude: the rate is still `sin(pitch) × airspeed`, roughly 3.7 m/s.
+ */
+export const FLY_AIRSPEED_FLOOR_MPS = 12;
+/**
+ * How steeply a flier banks at full lock, in degrees.
+ *
+ * The bank is the TURN made visible. The room already holds the wheel
+ * (`steerToward`) and the yaw it produces, so the roll it publishes comes from
+ * that same wheel: a page draws the attitude the FLIGHT has, not the attitude a
+ * key is asking for, and every other page can draw it too.
+ */
+export const FLY_BANK_DEG = 26;
+
+/**
+ * The roll for a turn, in degrees: positive is a right bank.
+ *
+ * Priced by speed as well as lock, because a bank IS the turn at speed: a plane
+ * at walking pace laid over 26° reads as falling, not turning.
+ */
+export function bankOf(steer, mph) {
+  const grip = Math.min(1, Math.max(0, Math.abs(mph) / 60));
+  return Math.round(steer * FLY_BANK_DEG * grip * 10) / 10;
+}
+
+/**
+ * Centre-to-centre distance at which two cars touch, in metres.
+ *
+ * A car is 4.6 m long and 1.9 m wide, so two of them meet nose to tail at 4.6 m
+ * and side by side at 1.9 m; the room uses one number and takes the smaller
+ * error. Only a step that ENTERS this disc is refused — every car is seated at
+ * the route head, so refusing overlap outright would weld the grid down.
+ */
+export const CAR_CLEAR_M = 3.6;
 export const STEER_RATE_PER_SEC = 3.2;
 export const STEER_RETURN_PER_SEC = 6.0;
 export const YAW_DEG_PER_SEC = 58;
@@ -161,9 +208,38 @@ export function integrateTo(speed, throttle, brake, dt, ceiling) {
   return Math.min(Math.max(speed + delta * dt, 0), ceiling);
 }
 
-export function climbToward(altitude, rise, lower, dt) {
-  const rate = rise ? CLIMB_MPS : lower ? -CLIMB_MPS : 0;
+/**
+ * The nose attitude a held Up/Down trims to, in degrees.
+ *
+ * HOLD, not spring: a plane trimmed nose-up stays nose-up, which is what makes
+ * a climb something a person aims rather than something a key does to them.
+ * Releasing the key leaves the attitude where it is; the other key trims it back.
+ */
+export function trimPitch(pitch, rise, lower, dt) {
+  const rate = rise ? FLY_PITCH_RATE_DEG : lower ? -FLY_PITCH_RATE_DEG : 0;
+  return Math.min(Math.max(pitch + rate * dt, -FLY_PITCH_DEG), FLY_PITCH_DEG);
+}
+
+/**
+ * Altitude after one step of flying at a nose attitude.
+ *
+ * The climb rate is `sin(pitch) × airspeed`, which is what makes the nose the
+ * instrument and the throttle the power: pointing up at walking pace lifts
+ * almost nothing. The old version climbed at a flat 24 m/s whether the plane
+ * was at 5 mph or 180, so the nose had nothing to say and elevation was a lift
+ * button rather than an attitude.
+ */
+export function climbFromPitch(altitude, pitch, mps, dt) {
+  const airSpeed = Math.max(Math.abs(mps), FLY_AIRSPEED_FLOOR_MPS);
+  const rate = Math.sin((pitch * Math.PI) / 180) * airSpeed;
   return Math.min(Math.max(altitude + rate * dt, FLY_MIN_ALT_M), FLY_MAX_ALT_M);
+}
+
+/** Flat-earth metres between two points, on the room's own local frame. */
+export function metresBetween(aLat, aLon, bLat, bLon) {
+  const north = (bLat - aLat) * 111_320;
+  const east = (bLon - aLon) * 111_320 * Math.cos((aLat * Math.PI) / 180);
+  return Math.hypot(north, east);
 }
 
 export function steerToward(steer, target, dt) {
@@ -296,6 +372,10 @@ function playerRecord(id, name, lat, lon, bearing, mode) {
     speedMph: 0,
     mode,
     altitude: mode === 'fly' ? FLY_START_ALT_M : 0,
+    /** Nose attitude, degrees: a car has none, a flier trims it. */
+    pitch: 0,
+    /** Bank, degrees, positive right: published so every page draws the turn. */
+    roll: 0,
     health: 100,
     score: 0,
     lap: 0,
@@ -962,6 +1042,8 @@ export function stepRoom(room, nowMs, onRemoved = null) {
       if (nowMs - live.deadAtMs >= RESPAWN_MS) {
         live.player.health = 100;
         live.player.altitude = modeOf(live.player.mode) === 'fly' ? FLY_START_ALT_M : 0;
+        live.player.pitch = 0;
+        live.player.roll = 0;
         const [start, next] = room.route;
         if (start) {
           live.player.lat = start.lat;
@@ -982,25 +1064,53 @@ export function stepRoom(room, nowMs, onRemoved = null) {
       dt,
       ceiling,
     );
-    if (mode === 'fly') {
-      live.player.altitude = climbToward(
-        live.player.altitude,
-        live.input.rise,
-        live.input.lower,
-        dt,
-      );
-    } else {
-      live.player.altitude = 0;
-    }
-    live.steer = steerToward(live.steer, live.input.steering, dt);
     const mps = speed * 0.44704;
+    // A flier's Up/Down trims the NOSE, and the nose is what climbs: elevation
+    // is a consequence of attitude and airspeed, not a second axis.
+    live.player.pitch =
+      mode === 'fly' ? trimPitch(live.player.pitch, live.input.rise, live.input.lower, dt) : 0;
+    live.player.altitude =
+      mode === 'fly' ? climbFromPitch(live.player.altitude, live.player.pitch, mps, dt) : 0;
+    live.steer = steerToward(live.steer, live.input.steering, dt);
+    // The bank follows the wheel the room actually holds, so a turn is legible
+    // from another car and from another plane alike.
+    live.player.roll = mode === 'fly' ? bankOf(live.steer, speed) : 0;
     const yaw = live.steer * YAW_DEG_PER_SEC * yawShare(mps) * (mps > 0 ? 1 : 0);
     live.player.bearing = norm360(live.player.bearing + yaw * dt);
     const travel = norm360(live.player.bearing - slipDeg(live.steer, mps));
     const [lat, lon] = offset(live.player.lat, live.player.lon, mps * dt, travel);
-    live.player.lat = lat;
-    live.player.lon = lon;
-    live.player.speedMph = speed;
+    // The room's cars are solid to each other. Only a step that ENTERS another
+    // car is refused (see `CAR_CLEAR_M`): every car is seated at the route head,
+    // so a rule against overlap would pin the whole grid where it spawned.
+    let free = true;
+    if (mode === 'drive') {
+      for (const [otherId, other] of room.players) {
+        if (
+          otherId === live.player.id ||
+          modeOf(other.player.mode) !== 'drive' ||
+          other.player.health <= 0
+        ) {
+          continue;
+        }
+        const wasClear =
+          metresBetween(live.player.lat, live.player.lon, other.player.lat, other.player.lon) >
+          CAR_CLEAR_M;
+        const nowClose = metresBetween(lat, lon, other.player.lat, other.player.lon) <= CAR_CLEAR_M;
+        if (wasClear && nowClose) {
+          free = false;
+          break;
+        }
+      }
+    }
+    if (free) {
+      live.player.lat = lat;
+      live.player.lon = lon;
+      live.player.speedMph = speed;
+    } else {
+      // Stopped against a car, not deleted: the pose holds, the throttle stays
+      // with the press, and the next step is free the moment that car moves.
+      live.player.speedMph = 0;
+    }
   }
   updateCheckpoints(room);
   stepPhoenix(room, dt);

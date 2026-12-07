@@ -249,6 +249,10 @@ export interface PlanePlacement {
    * drawn under the city without it (see `VehiclePlacement.altitudeMetres`).
    */
   altitudeMetres?: number;
+  /** Nose attitude in degrees: positive climbs. The room's own `pitch` row. */
+  pitchDeg?: number;
+  /** Bank in degrees: positive is a right bank. Derived from the turn, not sent. */
+  rollDeg?: number;
 }
 
 /**
@@ -268,6 +272,8 @@ export function planeModelMatrix(placement: PlanePlacement): Mat4 {
     altitudeMetres: Number.isFinite(placement.altitudeMetres)
       ? Math.max(0, placement.altitudeMetres as number)
       : 0,
+    pitchDeg: Number.isFinite(placement.pitchDeg) ? (placement.pitchDeg as number) : 0,
+    rollDeg: Number.isFinite(placement.rollDeg) ? (placement.rollDeg as number) : 0,
   });
 }
 
