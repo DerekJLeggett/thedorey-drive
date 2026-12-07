@@ -5,6 +5,9 @@ node_modules/
 drive/dist/
 drive/.angular/
 *.log
+# The host's player record: runtime data, never source. (`node server.mjs`
+# writes here; a container writes to its volume instead.)
+host/data/
 # Compose reads this one, and it holds the AZ 511 key. The template travels.
 .env
 # The repo root ignores every `.env.*`, templates included; this one is the

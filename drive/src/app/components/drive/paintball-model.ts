@@ -17,6 +17,7 @@
  */
 import type { AircraftMesh, Mat4 } from '../world-view/aircraft-model';
 import { aircraftMesh, aircraftModelMatrix } from '../world-view/aircraft-model';
+import { PHOENIX_ROOM_ID } from './phoenix-model';
 
 /**
  * A ball is ONE sphere: an icosahedron subdivided once, in units of its own
@@ -323,6 +324,11 @@ export function paintColorFor(shooterId: string | null | undefined): Rgb {
   const id = typeof shooterId === 'string' ? shooterId.trim() : '';
   if (!id) {
     return paintRgb();
+  }
+  // The room's foe paints in flame, so a ball coming out of the bird is not
+  // mistaken for a driver's shot — and so the road it splashes stays legible.
+  if (id === PHOENIX_ROOM_ID) {
+    return [0.98, 0.45, 0.05];
   }
   const numbered = /(\d+)$/.exec(id);
   const seed = numbered ? Number(numbered[1]) : hashName(id);

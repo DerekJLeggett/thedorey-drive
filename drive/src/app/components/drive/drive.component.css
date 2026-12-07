@@ -484,6 +484,56 @@
   font-weight: 700;
 }
 
+/*
+ * The room's foe, across the top of the stage: a boss bar, not a row in the
+ * free-for-all. It lives at the centre because the right rail is the plan view
+ * and the scoreboard, and because a bar that moves when a player joins would be
+ * a bar nobody finds twice.
+ */
+.drive-boss {
+  position: absolute;
+  z-index: 5;
+  top: 0.75rem;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(26rem, calc(100% - 2rem));
+  padding: 0.5rem 0.75rem 0.55rem;
+  border: 1px solid rgba(251, 146, 60, 0.75);
+  border-radius: 0.5rem;
+  background: rgba(30, 10, 4, 0.86);
+  color: #ffedd5;
+  font-size: 0.76rem;
+  line-height: 1.35;
+  pointer-events: none;
+}
+
+.drive-boss > strong {
+  display: block;
+  margin-bottom: 0.3rem;
+  color: #fed7aa;
+}
+
+.drive-boss__health {
+  display: block;
+  height: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(251, 146, 60, 0.25);
+}
+
+.drive-boss__health-fill {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, #f97316, #fbbf24);
+  transition: width 0.2s linear;
+}
+
+.drive-boss__rule {
+  margin: 0.35rem 0 0;
+  color: #fdba74;
+  font-size: 0.7rem;
+}
+
 .drive-stage {
   position: relative;
   height: clamp(15rem, 52vh, 32rem);

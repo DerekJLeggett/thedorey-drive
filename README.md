@@ -55,10 +55,15 @@ answers four things besides files:
 - `GET /room/status` → who is in the hosted room before joining it
   (`{room, players, route, tick}`, no resume token). The socket itself is
   `GET /room`, below.
+- `GET /leaderboard` → a plain page of who played, for how long, and what they
+  scored; `?by=time|points|best|laps` picks the ordering. `GET
+  /leaderboard.json` is the same rows for anything that would rather draw its
+  own, and `GET /stats` is this browser's own row by cookie.
 
 Environment: `PORT` (8090), `HOST` (127.0.0.1), `DRIVE_DIST`, `AZ511_API_KEY`,
-`DRIVE_TRAFFIC_API`, `DRIVE_ROOM_URL`, and `DRIVE_ROOM` (default on; `0` turns
-the hosted room off).
+`DRIVE_TRAFFIC_API`, `DRIVE_ROOM_URL`, `DRIVE_ROOM` (default on; `0` turns the
+hosted room off), `DRIVE_STATS` (default on; `0` keeps no record at all) and
+`DRIVE_STATS_FILE` (default `host/data/stats.json`).
 
 `npm test` in `host/` runs the AZ 511 shaping, room-physics and WebSocket tests
 (`node --test`, no dependencies; the room cases open a loopback socket).
@@ -119,6 +124,75 @@ a fraction of a percent of one core, and Node is single-threaded whichever plan
 you pick. **Size by data transfer, not vCPU** — that is the only scarce
 resource here, and `DRIVE_ROOM_URL` is the only way to run a second room.
 
+### A common foe, now and then
+
+Players fight each other, and sometimes they face the same thing. After 20 s of
+ashes a **phoenix** rises out of the road the room is racing on and patrols it at
+18 m/s. Every 3 s it spits a five-ball fan down the street at whoever is nearest:
+20 damage, and — the reason it exists — **one point off the score of every car it
+paints**. Put 900 damage into it between you and it comes apart; the car that
+lands the last ball takes 10 points, and it is ashes for the next 20 s before it
+rises again.
+
+It travels as one extra row in `players` (`id: 'phoenix'`, mode `fly`, health as
+a percentage) — that is the whole wire contract. It is not in `room.players`,
+takes no input, cannot be joined, and never appears in `/room/status`: the lobby
+lists people. Its balls are ordinary room balls with `shooter: 'phoenix'`, so
+they are drawn, stepped and broken by the same code as anyone else's, and a
+car's ball that reaches its 12 m body breaks on it. A room with no street, or
+with nobody in it, keeps its ashes cold.
+
+The page draws it as a BIRD (`drive/src/app/components/drive/phoenix-model.ts`):
+a body of boxes and two wings that beat from the shoulder, at the room's own
+24 m span, so the silhouette and the hit box agree. It is taken out of the
+player count and given its own boss bar across the stage — a solo room reads
+"1 player" — and the rising and the falling are announced in the page's own note
+line. A page that does not know the id still draws the row as a flier, which is
+why the row is the wire and the bird is the drawing.
+
+### Who played, and for how long
+
+The room is the only authority, and that is the anti-cheat story: a page sends
+five buttons and a sequence number, never a position, a speed, a health value or
+a score. `applyInput` reads exactly those six fields and drops everything else,
+so a join carrying `score: 9999` is simply not read (`host/test/integrity.test.mjs`
+holds that line, and a held trigger still pays one ball per 450 ms cooldown
+however many messages arrive). A socket may push 120 messages a second — four
+times the page's own pace — and is closed with 1008 beyond that, because the tick
+is the only thing here that a flood can starve.
+
+A player's time is measured by the same room, and needs an identity: a 128-bit
+random key the host issues in an `HttpOnly` cookie, sent back automatically on
+the websocket handshake because the socket is same-origin. The page never sees
+it, and it is never broadcast — snapshots and `/room/status` carry no key and no
+resume token. Time is credited to the last **contact**, so a laptop that sleeps
+mid-race does not bank its 15-second grace window, and a reload inside that
+window resumes the same session rather than starting a second one.
+
+What is stored is keyed by a SHA-256 prefix of that key, never the key itself,
+so reading `stats.json` does not hand anyone a working identity:
+
+| field | meaning |
+| --- | --- |
+| `playedMs`, `sessions` | time in the room, and how many visits added up to it |
+| `points`, `bestScore` | points earned in total, and the best single room |
+| `laps`, `hits`, `wrecks`, `shots` | the room's own counters |
+| `foeWrecks` | kills on the phoenix, apart from car wrecks (the 🔥 column) |
+
+Reports are deltas, which is what makes the bookkeeping idempotent: a `leave`
+message followed by the socket closing, an eviction fifteen seconds after a
+disconnect and a shutdown that flushes a live car all add up once instead of
+three times. Writes are debounced and atomic (temp file, then rename), and
+`SIGTERM` writes the room out before the process leaves — so `docker compose up`
+does not quietly forget who was driving.
+
+It is **not authentication**. A cookie is client-controlled, so a determined
+visitor can mint a fresh key and appear as a stranger with a clean record; that
+is sybil resistance and it needs accounts or invites, which is a different
+program. What the identity does buy is that nobody can act as a player whose key
+they do not hold, and that two people called `Sam` are two rows. Cookie-less
+browsers still drive; they just have no row to come back to.
+
 `websocket.mjs` is the RFC 6455 server half, written out because this host has
 no dependencies: masked client frames, the 16- and 64-bit length escapes,
 fragmentation, ping/pong, a close echo and a 1 MiB cap per message (a 400-point
@@ -134,7 +208,8 @@ route is ~16 KB, so the cap is a fault guard rather than a limit anyone meets).
 - `DRIVE_ROOM_URL` names an external room and this host starts none (two rooms
   on one page is a lobby that reads one and joins the other); `DRIVE_ROOM=0`
   switches the hosted room off.
-- Nothing is persisted: a restart is an empty room, exactly as the shell's is.
+- The room is not persisted: a restart is an empty room, exactly as the
+  shell's is. A player's record is, below.
 
 ### Docker
 

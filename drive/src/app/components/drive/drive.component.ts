@@ -272,6 +272,16 @@ import {
   sizedBallMetres,
   sizedSplatMetres,
 } from './paintball-model';
+import {
+  PHOENIX_ROOM_ID,
+  phoenixBodyColor,
+  phoenixBodyMatrix,
+  phoenixFlapDegrees,
+  phoenixMesh,
+  phoenixWingColor,
+  phoenixWingMatrix,
+  phoenixWingMesh,
+} from './phoenix-model';
 import { PropPhysics } from './prop-physics';
 import {
   VEHICLE_FRAGMENT_SHADER,
@@ -284,7 +294,9 @@ import {
   policeColor,
   policeLightColor,
   policeLightMesh,
+  simpleVehicleMesh,
   trafficColor,
+  carTier,
   vehicleColor,
   vehicleLengthMetres,
   vehicleMesh,
@@ -580,6 +592,15 @@ interface Vehicle3dState {
   turretNormals: WebGLBuffer;
   turretIndices: WebGLBuffer;
   turretCount: number;
+  /**
+   * The far car: five boxes, for a car too small on screen to resolve its own
+   * doors (see `carTier`). Same palette contract, own buffers.
+   */
+  simplePositions: WebGLBuffer;
+  simpleNormals: WebGLBuffer;
+  simpleColours: WebGLBuffer;
+  simpleIndices: WebGLBuffer;
+  simpleCount: number;
   /** One box, drawn once per ball in flight and once per splat. */
   ballPositions: WebGLBuffer;
   ballNormals: WebGLBuffer;
@@ -611,6 +632,24 @@ interface Vehicle3dState {
   planeNormals: WebGLBuffer;
   planeIndices: WebGLBuffer;
   planeCount: number;
+  /**
+   * The room's foe, when it is aloft — a BIRD, not the flier its `fly` row
+   * would otherwise draw (see `phoenix-model`). `null` while it is ashes.
+   */
+  phoenix: MultiplayerPlayer | null;
+  phoenixPositions: WebGLBuffer;
+  phoenixNormals: WebGLBuffer;
+  phoenixIndices: WebGLBuffer;
+  phoenixCount: number;
+  /** One wing mesh per side, each flapping about its own shoulder. */
+  leftWingPositions: WebGLBuffer;
+  leftWingNormals: WebGLBuffer;
+  leftWingIndices: WebGLBuffer;
+  leftWingCount: number;
+  rightWingPositions: WebGLBuffer;
+  rightWingNormals: WebGLBuffer;
+  rightWingIndices: WebGLBuffer;
+  rightWingCount: number;
   selfId: string | null;
   /**
    * The road's own traffic, beside the room's players.
@@ -1210,6 +1249,19 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
    */
   readonly planeModels = signal(0);
   /**
+   * The room's foe, when it is aloft, as the room describes it.
+   *
+   * Read off `players` and not off the 3D layer, so the boss bar and its
+   * announcement work on a box that draws the flat dots too.
+   */
+  readonly foe = computed(
+    () => this.multiplayer.players().find((player) => player.id === PHOENIX_ROOM_ID) ?? null,
+  );
+  /** Everyone in the room who is a person, the foe excluded. */
+  readonly roomPlayers = computed(() =>
+    this.multiplayer.players().filter((player) => player.id !== PHOENIX_ROOM_ID),
+  );
+  /**
    * Whether THIS page is flying.
    *
    * Before a join the answer is the choice on screen; once the room answers it
@@ -1253,7 +1305,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   readonly streetWidthMetres = CARRIAGEWAY.halfWidthM * 2;
   /** Whoever has the most points, so the scoreboard can crown exactly one row. */
   readonly paintLeader = computed(() => {
-    const players = this.multiplayer.players();
+    const players = this.roomPlayers();
     if (!players.length) {
       return null;
     }
@@ -1485,6 +1537,8 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   private readonly selfTrack = new PoseTrack();
   /** The newest splat already announced, so one hit is said once. */
   private lastSplatId = 0;
+  /** Whether the foe was aloft last time, so a rising is a TRANSITION. */
+  private foeWasAloft = false;
   /** Whether the splat list has been read since joining (see the effect below). */
   private paintSeeded = false;
   private paintHitTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1639,6 +1693,22 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         this.sayPaint(`Tagged by ${shooter?.name ?? 'another driver'}`, 'tagged');
         this.engineSound.splat('tagged');
       }
+    });
+    // The foe is announced once per rising, not once per snapshot, and the
+    // sentence carries the rule a driver has to know: its paint costs a point.
+    effect(() => {
+      const aloft = this.foe() !== null;
+      const was = this.foeWasAloft;
+      this.foeWasAloft = aloft;
+      if (!this.multiplayer.playerId() || aloft === was) {
+        return;
+      }
+      this.sayPaint(
+        aloft
+          ? 'A phoenix rises from the ashes — every hit it lands takes a point.'
+          : 'The phoenix falls to ashes. Ten points to whoever landed the last ball.',
+        aloft ? 'hint' : 'hit',
+      );
     });
   }
 
@@ -5969,6 +6039,23 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   readonly cameraFrame = signal('');
   /** The 3D car layer, or null while it is not wanted or not buildable. */
   private vehicle3d: Vehicle3dState | null = null;
+  /**
+   * Cars drawn at full detail and at the box tier, this frame.
+   *
+   * The LOD is a decision that has to be visible from outside — a change that
+   * silently drew every car as five boxes would look right in a screenshot and
+   * be wrong in a race — so the counts are published, not just used.
+   */
+  private lodDetail = 0;
+  private lodSimple = 0;
+  /** What the model layer cost, for `/perf` and the live probe. */
+  readonly modelPerf = signal<{
+    ms: number;
+    detail: number;
+    simple: number;
+    triangles: number;
+  } | null>(null);
+  private perfPublishMs = 0;
   /** The lobby's `/status` poll, while this page is deciding whether to join. */
   private roomPreviewTimer: ReturnType<typeof setInterval> | null = null;
   /** The map's terrain height at a rounded point, recent enough to reuse. */
@@ -6511,11 +6598,15 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         return null;
       }
       const mesh = vehicleMesh();
+      const simple = simpleVehicleMesh();
       const light = policeLightMesh();
       const turret = paintballTurretMesh();
       const ball = paintballMesh();
       const hydrant = hydrantMesh();
       const plane = planeMesh();
+      const phoenix = phoenixMesh();
+      const leftWing = phoenixWingMesh(-1);
+      const rightWing = phoenixWingMesh(1);
       const upload = (
         target: number,
         data: Float32Array | Uint16Array | Uint8Array,
@@ -6536,6 +6627,11 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         colours: upload(gl.ARRAY_BUFFER, mesh.colours),
         indices: upload(gl.ELEMENT_ARRAY_BUFFER, mesh.indices),
         count: mesh.indices.length,
+        simplePositions: upload(gl.ARRAY_BUFFER, simple.positions),
+        simpleNormals: upload(gl.ARRAY_BUFFER, simple.normals),
+        simpleColours: upload(gl.ARRAY_BUFFER, simple.colours),
+        simpleIndices: upload(gl.ELEMENT_ARRAY_BUFFER, simple.indices),
+        simpleCount: simple.indices.length,
         lightPositions: upload(gl.ARRAY_BUFFER, light.positions),
         lightNormals: upload(gl.ARRAY_BUFFER, light.normals),
         lightIndices: upload(gl.ELEMENT_ARRAY_BUFFER, light.indices),
@@ -6556,6 +6652,18 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         planeNormals: upload(gl.ARRAY_BUFFER, plane.normals),
         planeIndices: upload(gl.ELEMENT_ARRAY_BUFFER, plane.indices),
         planeCount: plane.indices.length,
+        phoenixPositions: upload(gl.ARRAY_BUFFER, phoenix.positions),
+        phoenixNormals: upload(gl.ARRAY_BUFFER, phoenix.normals),
+        phoenixIndices: upload(gl.ELEMENT_ARRAY_BUFFER, phoenix.indices),
+        phoenixCount: phoenix.indices.length,
+        leftWingPositions: upload(gl.ARRAY_BUFFER, leftWing.positions),
+        leftWingNormals: upload(gl.ARRAY_BUFFER, leftWing.normals),
+        leftWingIndices: upload(gl.ELEMENT_ARRAY_BUFFER, leftWing.indices),
+        leftWingCount: leftWing.indices.length,
+        rightWingPositions: upload(gl.ARRAY_BUFFER, rightWing.positions),
+        rightWingNormals: upload(gl.ARRAY_BUFFER, rightWing.normals),
+        rightWingIndices: upload(gl.ELEMENT_ARRAY_BUFFER, rightWing.indices),
+        rightWingCount: rightWing.indices.length,
         aPos: gl.getAttribLocation(program, 'aPos'),
         aNormal: gl.getAttribLocation(program, 'aNormal'),
         aColor: gl.getAttribLocation(program, 'aColor'),
@@ -6567,6 +6675,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         uVertexColor: gl.getUniformLocation(program, 'uVertexColor'),
         players: [],
         planes: [],
+        phoenix: null,
         selfId: null,
         traffic: [],
         shots: [],
@@ -6615,14 +6724,52 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   }
 
   /** Hand the current room to the custom layer, which reads no GeoJSON. */
+  /**
+   * Publish what the CAR loop cost, at most four times a second.
+   *
+   * This is the LOD's own subject — the loop that chooses a mesh and uploads a
+   * matrix per car — so the number is the one a tier change has to move. A
+   * signal set sixty times a second would run change detection for a number
+   * nobody reads that often; the same snapshot is on `globalThis` so a headless
+   * probe can read it without touching the DOM.
+   */
+  private noteVehiclePerf(ms: number): void {
+    const now = performance.now();
+    if (now - this.perfPublishMs < 250) {
+      return;
+    }
+    this.perfPublishMs = now;
+    const snapshot = {
+      ms: Math.round(ms * 100) / 100,
+      detail: this.lodDetail,
+      simple: this.lodSimple,
+      // The detail mesh is the baked saloon plus the blob's two triangles; the
+      // far tier is five boxes. Published because "the LOD is on" is only worth
+      // anything beside what it saved.
+      triangles: this.lodDetail * 2034 + this.lodSimple * 60,
+    };
+    this.modelPerf.set(snapshot);
+    try {
+      (globalThis as { __driveModelPerf?: typeof snapshot }).__driveModelPerf = snapshot;
+    } catch {
+      // A locked-down global is not a reason to stop drawing.
+    }
+  }
+
   private setVehiclePlayers(players: readonly MultiplayerPlayer[], selfId: string | null): void {
     if (!this.vehicle3d) {
       return;
     }
+    // The foe is a row the page DRAWS, not a player it plays: it is taken out of
+    // both lists here, so it never becomes a remote car, a flier model, or a
+    // row in the scoreboard's count.
+    const foe = players.find((player) => player.id === PHOENIX_ROOM_ID) ?? null;
+    const people = players.filter((player) => player.id !== PHOENIX_ROOM_ID);
     // A plane is not a car: its model at the ground position would drive along
     // the road under it. Fliers are drawn by `MULTIPLAYER_AIR_LAYER` instead.
-    this.vehicle3d.players = players.filter((player) => player.mode !== 'fly');
-    this.vehicle3d.planes = players.filter((player) => player.mode === 'fly');
+    this.vehicle3d.players = people.filter((player) => player.mode !== 'fly');
+    this.vehicle3d.planes = people.filter((player) => player.mode === 'fly');
+    this.vehicle3d.phoenix = foe;
     this.vehicle3d.selfId = selfId;
     // The HUD carries what is really drawn, so a live probe can tell a plane
     // MODEL from a flier's flat dot (`data-plane-models`).
@@ -6886,6 +7033,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       !state ||
       (!state.players.length &&
         !state.planes.length &&
+        !state.phoenix &&
         !state.traffic.length &&
         !state.shots.length &&
         !state.splats.length &&
@@ -6917,7 +7065,41 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     }
     this.setVehicleVertexColor(gl, state, true);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, state.indices);
+    // Measured AT THE CAR, not at the view's centre. A pitched camera's scale
+    // changes by an order of magnitude between the near road and the horizon,
+    // so a centre-priced tier drew the car under the camera and the one 200 m
+    // up the road at the same detail (seen in a headless probe, 2026-12-07: one
+    // car, ~10 px on screen, still reported "detail"). Two `project` calls per
+    // car is the honest price of the right answer.
+    let bound: 'detail' | 'simple' | null = null;
+    this.lodDetail = 0;
+    this.lodSimple = 0;
+    const startedMs = performance.now();
     for (const player of state.players) {
+      const tier = carTier(length, this.metresPerPixelAt(player.lat, player.lon));
+      if (tier !== bound) {
+        bound = tier;
+        gl.bindBuffer(gl.ARRAY_BUFFER, tier === 'detail' ? state.positions : state.simplePositions);
+        gl.vertexAttribPointer(state.aPos, 3, gl.FLOAT, false, 0, 0);
+        gl.bindBuffer(
+          gl.ARRAY_BUFFER,
+          tier === 'detail' ? state.normals : state.simpleNormals,
+        );
+        gl.vertexAttribPointer(state.aNormal, 3, gl.FLOAT, false, 0, 0);
+        if (state.aColor >= 0) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, tier === 'detail' ? state.colours : state.simpleColours);
+          gl.vertexAttribPointer(state.aColor, 3, gl.UNSIGNED_BYTE, true, 0, 0);
+        }
+        gl.bindBuffer(
+          gl.ELEMENT_ARRAY_BUFFER,
+          tier === 'detail' ? state.indices : state.simpleIndices,
+        );
+      }
+      if (tier === 'detail') {
+        this.lodDetail += 1;
+      } else {
+        this.lodSimple += 1;
+      }
       const colour = vehicleColor({
         self: player.id === state.selfId,
         alive: player.health > 0,
@@ -6938,8 +7120,14 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
           rollDeg: this.wreckRoll(player.id),
         }),
       );
-      gl.drawElements(gl.TRIANGLES, state.count, gl.UNSIGNED_SHORT, 0);
+      gl.drawElements(
+        gl.TRIANGLES,
+        tier === 'detail' ? state.count : state.simpleCount,
+        gl.UNSIGNED_SHORT,
+        0,
+      );
     }
+    this.noteVehiclePerf(performance.now() - startedMs);
     // The roof marker, over each player's own car: a barrel aimed where the car
     // faces, so a shot's direction is legible before it is fired.
     if (state.turretCount && state.players.length) {
@@ -7003,6 +7191,59 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
           }),
         );
         gl.drawElements(gl.TRIANGLES, state.planeCount, gl.UNSIGNED_SHORT, 0);
+      }
+    }
+    // The foe, as a BIRD: a body and two wings that beat from the shoulder.
+    // Its own two meshes, because a wing rotating about its middle would saw
+    // through the body, and because the shape is what tells a driver that the
+    // thing over the road is not another player's plane.
+    if (state.phoenix && state.phoenixCount) {
+      this.setVehicleVertexColor(gl, state, false);
+      const flap = phoenixFlapDegrees(performance.now());
+      const pose = {
+        lat: state.phoenix.lat,
+        lon: state.phoenix.lon,
+        headingDeg: state.phoenix.bearing,
+        // The room reports height above the STREET; a custom layer's z is sea
+        // level, so the ground under the bird is added here.
+        altitudeMetres:
+          this.groundHeight(state.phoenix.lat, state.phoenix.lon) +
+          Math.max(0, state.phoenix.altitude),
+      };
+      const body = phoenixBodyColor();
+      gl.uniform3f(state.uColor, body[0], body[1], body[2]);
+      gl.bindBuffer(gl.ARRAY_BUFFER, state.phoenixPositions);
+      gl.vertexAttribPointer(state.aPos, 3, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, state.phoenixNormals);
+      gl.vertexAttribPointer(state.aNormal, 3, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, state.phoenixIndices);
+      gl.uniformMatrix4fv(state.uModel, false, phoenixBodyMatrix(pose, flap));
+      gl.drawElements(gl.TRIANGLES, state.phoenixCount, gl.UNSIGNED_SHORT, 0);
+
+      const flame = phoenixWingColor();
+      gl.uniform3f(state.uColor, flame[0], flame[1], flame[2]);
+      for (const side of [1, -1] as const) {
+        gl.bindBuffer(
+          gl.ARRAY_BUFFER,
+          side === 1 ? state.rightWingPositions : state.leftWingPositions,
+        );
+        gl.vertexAttribPointer(state.aPos, 3, gl.FLOAT, false, 0, 0);
+        gl.bindBuffer(
+          gl.ARRAY_BUFFER,
+          side === 1 ? state.rightWingNormals : state.leftWingNormals,
+        );
+        gl.vertexAttribPointer(state.aNormal, 3, gl.FLOAT, false, 0, 0);
+        gl.bindBuffer(
+          gl.ELEMENT_ARRAY_BUFFER,
+          side === 1 ? state.rightWingIndices : state.leftWingIndices,
+        );
+        gl.uniformMatrix4fv(state.uModel, false, phoenixWingMatrix(pose, side, flap));
+        gl.drawElements(
+          gl.TRIANGLES,
+          side === 1 ? state.rightWingCount : state.leftWingCount,
+          gl.UNSIGNED_SHORT,
+          0,
+        );
       }
     }
     // The road's own cars, in ordinary paints: orange and sky blue already mean

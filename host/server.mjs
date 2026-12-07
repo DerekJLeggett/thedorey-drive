@@ -2,7 +2,7 @@
 /**
  * The public host for `standalone/drive`.
  *
- * It does four things and deliberately nothing else:
+ * It does five things and deliberately nothing else:
  *
  * 1. serves the built page (with a SPA fallback and honest MIME types),
  * 2. answers `/config.js`, which is where the page learns what its host has,
@@ -11,7 +11,11 @@
  *    cross-origin `fetch` (measured 2026-12-06: the first roam from a browser
  *    logged `…/s2/favicons… blocked by CORS policy`). Never an open proxy —
  *    the URL is reduced to a host and a path that are compared, not trusted,
- * 4. runs a room, because the desktop shell's is LAN-only (see below).
+ * 4. runs a room, because the desktop shell's is LAN-only (see below),
+ * 5. keeps a player's record — time in the room, points, laps, hits and a
+ *    leaderboard — under an identity this host issues and the page never sees
+ *    (`identity.mjs`, `stats.mjs`). A browser only gets a row by holding the
+ *    cookie it was given; the numbers in it are the room's own.
  *
  * The two optional halves:
  *
@@ -38,7 +42,10 @@
  * Usage:  node server.mjs   (PORT=8090 HOST=0.0.0.0 node server.mjs)
  */
 import { feed as az511Feed, status as az511Status } from './az511.mjs';
+import { newPlayerKey, playerCookie, playerKeyOf } from './identity.mjs';
+import { leaderboardBody, leaderboardHtml } from './leaderboard.mjs';
 import { RoomHub, attachRoom } from './room.mjs';
+import { StatsStore } from './stats.mjs';
 import { createReadStream, existsSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname, join, normalize, resolve, sep } from 'node:path';
@@ -62,7 +69,18 @@ const AZ511_KEYED = Boolean((process.env.AZ511_API_KEY ?? '').trim());
  * naming a replacement, which is a host that draws a drive and no lobby.
  */
 const ROOM_ENABLED = String(process.env.DRIVE_ROOM ?? '1') !== '0';
-const ROOM_HUB = ROOM_ENABLED && !ROOM ? new RoomHub() : null;
+/**
+ * The player record. On by default, because a leaderboard that nobody turned on
+ * is the feature not existing; `DRIVE_STATS=0` is a host that keeps nothing.
+ *
+ * The default file lives beside the host so a bare `node server.mjs` writes
+ * somewhere findable; a container points it at a mounted volume (`/app/data`),
+ * which is what makes the record outlive a deploy.
+ */
+const STATS_ON = String(process.env.DRIVE_STATS ?? '1') !== '0';
+const STATS_FILE = (process.env.DRIVE_STATS_FILE ?? join(HERE, 'data', 'stats.json')).trim();
+const STATS = STATS_ON ? new StatsStore({ file: STATS_FILE }) : null;
+const ROOM_HUB = ROOM_ENABLED && !ROOM ? new RoomHub({ stats: STATS }) : null;
 
 const MIME = new Map(Object.entries({
   '.html': 'text/html; charset=utf-8',
@@ -95,6 +113,23 @@ const send = (res, status, type, body) => {
 };
 
 /**
+ * Whether the browser reached this host over TLS.
+ *
+ * Behind Caddy the socket is plain http, and `X-Forwarded-Proto` is the only
+ * honest answer; locally there is no proxy and the socket knows. Both callers
+ * need it: the socket URL (a page handed `ws://` on an https origin is blocked
+ * as mixed content) and the identity cookie (a `Secure` cookie set over http is
+ * refused, which would silently restart a player's record on every visit).
+ */
+const secureRequest = (request) => {
+  const forwarded = String(request.headers['x-forwarded-proto'] ?? '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  return forwarded ? forwarded === 'https' : Boolean(request.socket.encrypted);
+};
+
+/**
  * The room URL, built per request because it carries the host the page was
  * served from (a preview deployment, a proxy, an https origin all differ).
  *
@@ -110,12 +145,7 @@ const roomUrlFor = (request) => {
     return '';
   }
   const host = request.headers.host ?? `${HOST}:${PORT}`;
-  const forwarded = String(request.headers['x-forwarded-proto'] ?? '')
-    .split(',')[0]
-    .trim()
-    .toLowerCase();
-  const secure = forwarded ? forwarded === 'https' : Boolean(request.socket.encrypted);
-  return `${secure ? 'wss' : 'ws'}://${host}/room`;
+  return `${secureRequest(request) ? 'wss' : 'ws'}://${host}/room`;
 };
 
 const configScript = (roomUrl) => {
@@ -191,8 +221,62 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url ?? '/', `http://${request.headers.host ?? HOST}`);
   const pathname = decodeURIComponent(url.pathname);
 
+  /**
+   * Who this is, for the record — and only the record.
+   *
+   * A visitor without a key is given one here, on the page's own response, and
+   * the websocket handshake carries it back automatically because it is
+   * same-origin. Nothing in the game depends on it: a browser with cookies off
+   * drives exactly as before and simply has no row to come back to. `/api/` is
+   * skipped so a logo request or a bundle does not mint an identity.
+   */
+  let playerKey = STATS ? playerKeyOf(request) : null;
+  if (STATS && !playerKey && request.method === 'GET' && !pathname.startsWith('/api/')) {
+    playerKey = newPlayerKey();
+    response.setHeader(
+      'set-cookie',
+      playerCookie(playerKey, { secure: secureRequest(request) }),
+    );
+  }
+
   if (pathname === '/config.js') {
     return send(response, 200, 'text/javascript; charset=utf-8', configScript(roomUrlFor(request)));
+  }
+  // The leaderboard: one plain page, and the same rows as JSON for anything
+  // that would rather draw its own. Neither is a snapshot — it reads the
+  // store, which is what the room wrote down.
+  if (STATS && (pathname === '/leaderboard' || pathname === '/leaderboard.json')) {
+    const body = leaderboardBody(STATS, {
+      by: url.searchParams.get('by'),
+      limit: url.searchParams.get('limit'),
+      key: playerKey,
+    });
+    if (pathname === '/leaderboard.json') {
+      return send(response, 200, 'application/json; charset=utf-8', JSON.stringify(body));
+    }
+    return send(response, 200, 'text/html; charset=utf-8', leaderboardHtml(body, { updatedMs: STATS.now() }));
+  }
+  // What this browser has done, without exposing anybody else's key: the
+  // answer is by cookie, so there is nothing to forge and nothing to probe.
+  if (STATS && pathname === '/stats') {
+    const row = playerKey ? STATS.rowOf(playerKey) : null;
+    return send(response, 200, 'application/json; charset=utf-8', JSON.stringify({
+      known: Boolean(row),
+      you: row
+        ? {
+            name: row.name,
+            playedMs: row.playedMs,
+            sessions: row.sessions,
+            points: row.points,
+            bestScore: row.bestScore,
+            laps: row.laps,
+            hits: row.hits,
+            wrecks: row.wrecks,
+            shots: row.shots,
+            lastSeenMs: row.lastSeenMs,
+          }
+        : null,
+    }));
   }
   // The lobby's read: who is in the room before joining it. Never a socket.
   if (pathname === '/room/status' && ROOM_HUB) {
@@ -207,6 +291,10 @@ const server = createServer(async (request, response) => {
       traffic: AZ511_KEYED || Boolean(TRAFFIC_API),
       az511: AZ511_KEYED,
       room: Boolean(ROOM || ROOM_HUB),
+      // What the record is, or false when this host keeps none. The file is
+      // named because "my leaderboard is empty" is usually "the volume is not
+      // mounted where I think it is".
+      stats: STATS ? { file: STATS.file, players: STATS.size } : false,
     }));
   }
   if (pathname.startsWith('/api/az511/')) {
@@ -248,8 +336,27 @@ const server = createServer(async (request, response) => {
 });
 
 if (ROOM_HUB) {
-  attachRoom(server, ROOM_HUB);
+  // The identity on a socket is the cookie the page was served with. It is not
+  // in the join message: a page's claim about who it is would be worth nothing.
+  attachRoom(server, ROOM_HUB, { keyOf: (request) => (STATS ? playerKeyOf(request) : null) });
 }
+
+/**
+ * Stop the way a container stops: SIGTERM, then write the room down.
+ *
+ * A session that is still being driven is in memory and nowhere else; without
+ * this, every `docker compose up` would quietly forget the last few minutes of
+ * whoever was playing. The timer is the escape hatch for a socket that will not
+ * finish, so a shutdown cannot hang a deploy.
+ */
+const shutdown = () => {
+  ROOM_HUB?.stop();
+  STATS?.close();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 2_000).unref();
+};
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
 
 server.listen(PORT, HOST, () => {
   console.log(`drive host on http://${HOST}:${PORT}`);
@@ -257,6 +364,9 @@ server.listen(PORT, HOST, () => {
   console.log(`  traffic: ${TRAFFIC_API ? `proxied from ${TRAFFIC_API}` : AZ511_KEYED ? 'AZ 511 via AZ511_API_KEY' : 'no key — the page says the feed is not configured'}`);
   console.log(
     `  room:    ${ROOM || (ROOM_HUB ? `ws://${HOST}:${PORT}/room (this host)` : 'off')}`,
+  );
+  console.log(
+    `  stats:   ${STATS ? `${STATS.size} players in ${STATS.file}` : 'off'}`,
   );
   console.log(`  logos:   /api/logo → ${LOGO_HOST}${LOGO_PATH}`);
 });

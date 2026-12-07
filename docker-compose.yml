@@ -24,6 +24,11 @@ services:
       # From .env; empty is the documented "no traffic feed" case — the routes
       # exist and say the feed is not configured.
       AZ511_API_KEY: ${AZ511_API_KEY:-}
+      # The player record, on the volume below. Without the volume every
+      # `docker compose up` would start from an empty leaderboard.
+      DRIVE_STATS_FILE: /app/data/stats.json
+    volumes:
+      - drive_data:/app/data
     healthcheck:
       # `/health` answers ok:false when the build is missing, which is not healthy.
       test:
@@ -57,3 +62,5 @@ services:
 volumes:
   caddy_data:
   caddy_config:
+  # Time in the room, points and laps, keyed by a hash of a player's cookie.
+  drive_data:

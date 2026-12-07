@@ -12,6 +12,13 @@
  *            {kind:'snapshot', tick, players, shots, splats}
  *   lobby  → GET /room/status → {room, players:[{name, mode, altitude}], route, tick}
  *
+ * A room sometimes has a foe. The PHOENIX is its own thing (see `stepPhoenix`),
+ * but it travels as one extra PLAYER ROW with `id: 'phoenix'`, mode `fly` and a
+ * health bar — because that is what the page already knows how to draw, name in
+ * its hit feed and paint on its scoreboard. It is not in `room.players`, never
+ * takes input and cannot be joined: the row is the wire's shape, not an
+ * account.
+ *
  * The route travels in `hello`, NOT in every tick. It is up to 400 points and
  * is fixed once the room has one, so putting it in the tick made it 75% of a
  * 24-player snapshot and 97% of a solo one — measured 2026-12-06, 21 KB per
@@ -35,7 +42,18 @@
  * - The socket IS the player's liveness. There is no LAN peer check, because a
  *   public room is the point; abuse control is a deployment's business (a
  *   reverse proxy, a rate limit), not a protocol baked into the tick.
- * - Nothing is persisted. A restart is an empty room, exactly as the shell's is.
+ * - The ROOM is not persisted: a restart is an empty room, exactly as the
+ *   shell's is. What survives a restart is a PLAYER's record (`stats.mjs`) —
+ *   time in the room, points, laps, hits — reported as deltas, so a leave that
+ *   arrives twice, a resume after a reload and an eviction long after a
+ *   disconnect all add up instead of double-counting.
+ * - The room is the only authority, and that is the anti-cheat story. A page
+ *   sends five booleans and a sequence number; it sends no position, no speed
+ *   and no score, and `applyInput` reads exactly those six fields and drops
+ *   everything else. A forged `score` in a join is not even read. The flood
+ *   guard in `attachRoom` bounds how many messages one socket may push, because
+ *   the tick is the only thing this process has to protect: a client that can
+ *   send faster than the room steps is a client that can starve it.
  */
 import { randomBytes } from 'node:crypto';
 
@@ -76,6 +94,49 @@ export const POINTS_PER_HIT = 1;
 export const POINTS_PER_WRECK = 5;
 export const LAP_POINTS = 3;
 export const CHECKPOINT_RADIUS_M = 9;
+
+/** The fire bird: a co-op foe that rises out of the road every few minutes. */
+export const PHOENIX_ID = 'phoenix';
+/** Paint it back to ashes; a full room gets there in a couple of volleys. */
+export const PHOENIX_MAX_HEALTH = 900;
+/**
+ * It flies LOW, on purpose. A paintball leaves the roof at 1.15 m on a 3° arc
+ * and never climbs above ~1.7 m, so a boss at 40 m would be unhittable by every
+ * car on the street. Seven metres is above a lorry and inside a lob's reach,
+ * with a 12 m body that a barrel only has to be pointing at.
+ */
+export const PHOENIX_ALT_M = 7;
+export const PHOENIX_RADIUS_M = 12;
+export const PHOENIX_SPEED_MPS = 18;
+export const PHOENIX_WAYPOINT_RADIUS_M = 30;
+/** 3 s between spits. */
+export const PHOENIX_VOLLEY_TICKS = 60;
+export const PHOENIX_BALLS_PER_VOLLEY = 5;
+export const PHOENIX_SPREAD_DEG = 26;
+/** Slower and steeper than a player's ball, so a volley rains onto the road. */
+export const PHOENIX_SHOT_SPEED_MPS = 55;
+export const PHOENIX_SHOT_PITCH_DEG = 12;
+/** A hit from the bird hurts less than a hit from another car... */
+export const PHOENIX_SHOT_DAMAGE = 20;
+/** ...but it TAKES A POINT, which is the whole point of the foe. */
+export const PHOENIX_POINT_PENALTY = 1;
+/** Killing it is the room's shared win, and it pays the last shooter. */
+export const PHOENIX_WRECK_POINTS = 10;
+/** 20 s of ashes between one bird and the next. */
+export const PHOENIX_ASHES_TICKS = 400;
+/** How far down the room's route it comes up: in view, never on the grid. */
+export const PHOENIX_RISE_AHEAD_M = 90;
+/**
+ * How many input messages one socket may send before it is closed.
+ *
+ * The page sends an input every 33 ms — 30 a second — so this is four times the
+ * real pace. It is deliberately generous: a reconnect burst, a laggy tab and a
+ * second page in one profile all fit, and a script that tries to talk 500 times
+ * a second does not. Fixing the number at all is the point; the room steps 20
+ * times a second and must not spend its budget parsing a flood.
+ */
+export const INPUTS_PER_WINDOW = 120;
+export const INPUT_WINDOW_MS = 1_000;
 
 const deg = (degrees) => (degrees * Math.PI) / 180;
 const norm360 = (degrees) => ((degrees % 360) + 360) % 360;
@@ -211,6 +272,17 @@ export function createRoom() {
     players: new Map(),
     shots: [],
     splats: [],
+    /** The foe's own state. `ashes` is the resting state, not a death. */
+    phoenix: {
+      state: 'ashes',
+      atTick: 0,
+      health: PHOENIX_MAX_HEALTH,
+      lat: 0,
+      lon: 0,
+      bearing: 0,
+      waypoint: 0,
+      lastVolleyTick: 0,
+    },
   };
 }
 
@@ -249,13 +321,24 @@ function defaultInput() {
  *
  * A resumed token keeps the id, the score and the position, which is what makes
  * a reload a reconnect rather than a new car.
+ *
+ * `key` is the host-issued identity from `identity.mjs`, if the request had one.
+ * It rides on the LIVE record and never on the player: the player is broadcast
+ * every 50 ms and a bearer identity has no business in a snapshot.
  */
-export function enter(room, join, nowMs) {
+export function enter(room, join, nowMs, key = null) {
   const token = typeof join?.resumeToken === 'string' ? join.resumeToken : null;
   if (token) {
     for (const [id, live] of room.players) {
       if (live.resumeToken === token) {
         live.player.connected = true;
+        // A resume opens a new segment of the SAME session: the time since the
+        // socket dropped was already closed off in `leave`, and a reload is not
+        // a second visit.
+        live.connectedSinceMs = nowMs;
+        if (key) {
+          live.key = live.key ?? key;
+        }
         live.lastSeenMs = nowMs;
         return { id, resumeToken: token };
       }
@@ -285,13 +368,88 @@ export function enter(room, join, nowMs) {
   room.players.set(id, {
     player,
     resumeToken,
+    key: key ?? null,
     input: defaultInput(),
     steer: 0,
     lastSeenMs: nowMs,
     lastShot: null,
     deadAtMs: null,
+    // The session, in the room's own numbers: when this segment of play opened,
+    // how long it has run, what it fired and what it hit. `reported` is the
+    // checkpoint a delta is measured from (see `pendingSession`).
+    connectedSinceMs: nowMs,
+    playedMs: 0,
+    hits: 0,
+    wrecks: 0,
+    /** Kills on the room's foe, kept apart from car wrecks: it is co-op work. */
+    foeWrecks: 0,
+    shots: 0,
+    reported: null,
   });
   return { id, resumeToken };
+}
+
+/**
+ * Move a player's accumulated time up to `nowMs`.
+ *
+ * Called every tick and again when a socket says goodbye, so the number a report
+ * carries is right whether the player left cleanly, was evicted fifteen seconds
+ * later, or was still driving when the process stopped. A player who is not
+ * connected has already been closed off, and adds nothing.
+ */
+export function accruePlay(live, nowMs) {
+  if (!live || live.connectedSinceMs === null || live.connectedSinceMs === undefined) {
+    return;
+  }
+  live.playedMs = (live.playedMs ?? 0) + Math.max(0, nowMs - live.connectedSinceMs);
+  live.connectedSinceMs = nowMs;
+}
+
+/**
+ * A player's session as it stands, in the shape `stats.mjs` stores.
+ *
+ * Cumulative, not a delta: the score and the lap count are the room's own, and
+ * time is everything accrued since the car was seated.
+ */
+export function sessionOf(live) {
+  return {
+    key: live?.key ?? null,
+    name: live?.player?.name ?? 'Driver',
+    playedMs: Math.round(live?.playedMs ?? 0),
+    points: live?.player?.score ?? 0,
+    laps: live?.player?.lap ?? 0,
+    hits: live?.hits ?? 0,
+    wrecks: live?.wrecks ?? 0,
+    foeWrecks: live?.foeWrecks ?? 0,
+    shots: live?.shots ?? 0,
+  };
+}
+
+/**
+ * What has happened since the last report, which is what gets ADDED to a row.
+ *
+ * Every field here is monotonic in a session (a score never falls, four laps do
+ * not become three), so the difference is safe to add and safe to send twice
+ * with a zero in it. `sessions` is paid once, on the first report.
+ */
+export function pendingSession(live, now = sessionOf(live)) {
+  const was = live?.reported ?? null;
+  const since = (field) => Math.max(0, now[field] - (was ? was[field] : 0));
+  return {
+    key: now.key,
+    name: now.name,
+    playedMs: since('playedMs'),
+    points: since('points'),
+    laps: since('laps'),
+    hits: since('hits'),
+    wrecks: since('wrecks'),
+    foeWrecks: since('foeWrecks'),
+    shots: since('shots'),
+    sessions: was ? 0 : 1,
+    // Cumulative, so a row's best room is the room's own high score and not a
+    // sum of the points earned across the evening.
+    score: now.points,
+  };
 }
 
 /** An input packet wins only when its sequence is not older than the stored one. */
@@ -319,12 +477,15 @@ export function applyInput(room, id, message, nowMs) {
 }
 
 /** A disconnect is not a removal: the player is kept for the grace window so a
- *  reload can resume the same car. */
+ *  reload can resume the same car. The clock stops here — sitting in the grace
+ *  window is not playing. */
 export function leave(room, id, nowMs) {
   const live = room.players.get(id);
   if (!live) {
     return;
   }
+  accruePlay(live, nowMs);
+  live.connectedSinceMs = null;
   live.player.connected = false;
   live.lastSeenMs = nowMs;
 }
@@ -382,8 +543,23 @@ export function aimPoint(room, shooterId, altitude, lat, lon, bearing) {
       best = { distance, id };
     }
   }
+  // The bird is a target too, and a generous one: it is 24 m across, so a car
+  // pointed down the road should not have to thread a 9° cone at its nose.
+  const phoenix = room.phoenix;
+  if (phoenix?.state === 'aloft') {
+    const away = distanceM(lat, lon, phoenix.lat, phoenix.lon);
+    const angle = bearingTo(lat, lon, phoenix.lat, phoenix.lon);
+    if (away <= SHOT_RANGE_M && angleDelta(bearing, angle) <= AIM_CONE_DEG) {
+      if (!best || away < best.distance) {
+        best = { distance: away, id: PHOENIX_ID };
+      }
+    }
+  }
   if (!best) {
     return offset(lat, lon, SHOT_RANGE_M, bearing);
+  }
+  if (best.id === PHOENIX_ID) {
+    return [phoenix.lat, phoenix.lon];
   }
   const target = room.players.get(best.id);
   if (!target) {
@@ -418,6 +594,7 @@ export function fireShots(room) {
     const shooter = room.players.get(id);
     if (shooter) {
       shooter.lastShot = room.tick;
+      shooter.shots = (shooter.shots ?? 0) + 1;
     }
     const [aimLat, aimLon] = aimPoint(room, id, altitude, lat, lon, bearing);
     const heading = bearingTo(lat, lon, aimLat, aimLon);
@@ -440,6 +617,200 @@ export function fireShots(room) {
   }
 }
 
+/**
+ * The first point at least `metres` along the room's route, and its index.
+ *
+ * By DISTANCE, not by index: a street's points are whatever Overpass returned,
+ * so index 12 is somewhere between 60 m and 2 km down the road.
+ */
+function pointAlongRoute(route, metres) {
+  let travelled = 0;
+  for (let index = 1; index < route.length; index += 1) {
+    travelled += distanceM(
+      route[index - 1].lat,
+      route[index - 1].lon,
+      route[index].lat,
+      route[index].lon,
+    );
+    if (travelled >= metres) {
+      return index;
+    }
+  }
+  return Math.max(0, route.length - 1);
+}
+
+/**
+ * The bird rises: full health, DOWN THE ROAD from the grid, facing away.
+ *
+ * It does not swoop from the sky; it comes up out of the tarmac where the ashes
+ * were, which is the story the room can actually tell with a lat, a lon and a
+ * tick.
+ *
+ * Not at route[0]: that is where every car is seated, and a 24 m bird rising on
+ * top of the grid fills the screen with a box and lands its first volley at
+ * point-blank (seen in a headless probe, 2026-12-07). It rises ~90 m ahead, in
+ * view and out of reach, and turns to patrol.
+ */
+function risePhoenix(room) {
+  const phoenix = room.phoenix;
+  const index = pointAlongRoute(room.route, PHOENIX_RISE_AHEAD_M);
+  const start = room.route[index] ?? room.route[0] ?? { lat: 0, lon: 0 };
+  const next = room.route[index + 1] ?? room.route[index - 1] ?? start;
+  phoenix.state = 'aloft';
+  phoenix.health = PHOENIX_MAX_HEALTH;
+  phoenix.lat = start.lat;
+  phoenix.lon = start.lon;
+  phoenix.bearing = routeBearing(start, next);
+  phoenix.waypoint = Math.min(index + 1, room.route.length - 1);
+  phoenix.lastVolleyTick = room.tick;
+}
+
+/** Where the nearest car is, for the volley's centre line. */
+function nearestCar(room) {
+  let best = null;
+  for (const live of room.players.values()) {
+    const away = distanceM(room.phoenix.lat, room.phoenix.lon, live.player.lat, live.player.lon);
+    if (!best || away < best.away) {
+      best = { away, live };
+    }
+  }
+  return best;
+}
+
+/**
+ * One volley: a fan of balls down the road, centred on the nearest car.
+ *
+ * "At all in their path" is why it is a FAN and not a homing shot: the bird
+ * spits where the road goes, and whoever is standing there is painted. The balls
+ * are ordinary room balls with `shooter: 'phoenix'`, so they are drawn, stepped
+ * and broken by the same code as any other.
+ */
+function spitPhoenix(room) {
+  const phoenix = room.phoenix;
+  if (room.tick - phoenix.lastVolleyTick < PHOENIX_VOLLEY_TICKS) {
+    return;
+  }
+  phoenix.lastVolleyTick = room.tick;
+  const target = nearestCar(room);
+  const centre = target
+    ? bearingTo(phoenix.lat, phoenix.lon, target.live.player.lat, target.live.player.lon)
+    : phoenix.bearing;
+  const step = PHOENIX_BALLS_PER_VOLLEY > 1 ? PHOENIX_SPREAD_DEG / (PHOENIX_BALLS_PER_VOLLEY - 1) : 0;
+  for (let index = 0; index < PHOENIX_BALLS_PER_VOLLEY; index += 1) {
+    const offsetDeg = (index - (PHOENIX_BALLS_PER_VOLLEY - 1) / 2) * step;
+    const heading = norm360(centre + offsetDeg);
+    const horizontal = PHOENIX_SHOT_SPEED_MPS * Math.cos(deg(PHOENIX_SHOT_PITCH_DEG));
+    room.nextShot += 1;
+    room.shots.push({
+      id: room.nextShot,
+      shooter: PHOENIX_ID,
+      lat: phoenix.lat,
+      lon: phoenix.lon,
+      altitude: PHOENIX_ALT_M,
+      east: horizontal * Math.sin(deg(heading)),
+      north: horizontal * Math.cos(deg(heading)),
+      up: -PHOENIX_SHOT_SPEED_MPS * Math.sin(deg(PHOENIX_SHOT_PITCH_DEG)),
+      bornTick: room.tick,
+    });
+  }
+  if (room.shots.length > 96) {
+    room.shots.splice(0, room.shots.length - 96);
+  }
+}
+
+/**
+ * One tick of the foe: rise, patrol the street, spit, or wait in the ashes.
+ *
+ * It patrols the ROOM's route at 18 m/s and re-points at the next waypoint it
+ * has not reached — a bird circling the same road everyone is racing, rather
+ * than a target that hovers in one place for whoever happens to be aiming at it.
+ */
+export function stepPhoenix(room, dt) {
+  const phoenix = room.phoenix;
+  if (!phoenix) {
+    return;
+  }
+  // No street, or nobody to threaten: the ashes stay cold. A room with an empty
+  // road has nowhere to put a giant bird and no one to spit at.
+  if (room.route.length < 3 || room.players.size === 0) {
+    return;
+  }
+  if (phoenix.state !== 'aloft') {
+    if (room.tick - phoenix.atTick >= PHOENIX_ASHES_TICKS) {
+      risePhoenix(room);
+    }
+    return;
+  }
+  const point = room.route[phoenix.waypoint] ?? room.route[room.route.length - 1];
+  if (point) {
+    const away = distanceM(phoenix.lat, phoenix.lon, point.lat, point.lon);
+    if (away <= PHOENIX_WAYPOINT_RADIUS_M) {
+      phoenix.waypoint = (phoenix.waypoint + 1) % room.route.length;
+    } else {
+      phoenix.bearing = bearingTo(phoenix.lat, phoenix.lon, point.lat, point.lon);
+      const [lat, lon] = offset(phoenix.lat, phoenix.lon, Math.min(PHOENIX_SPEED_MPS * dt, away), phoenix.bearing);
+      phoenix.lat = lat;
+      phoenix.lon = lon;
+    }
+  }
+  spitPhoenix(room);
+}
+
+/**
+ * The foe as the page sees it: one more row in `players`.
+ *
+ * `health` is a percentage because that is what the scoreboard's bar means, and
+ * the row is absent while the bird is ashes — a health bar at zero would read as
+ * a dead player, not a boss that is coming back.
+ */
+export function phoenixRow(room) {
+  const phoenix = room.phoenix;
+  if (!phoenix || phoenix.state !== 'aloft') {
+    return null;
+  }
+  return {
+    id: PHOENIX_ID,
+    name: 'Phoenix',
+    lat: phoenix.lat,
+    lon: phoenix.lon,
+    bearing: phoenix.bearing,
+    speedMph: PHOENIX_SPEED_MPS / 0.44704,
+    mode: 'fly',
+    altitude: PHOENIX_ALT_M,
+    health: Math.max(1, Math.round((phoenix.health / PHOENIX_MAX_HEALTH) * 100)),
+    score: 0,
+    lap: 0,
+    checkpoint: 0,
+    connected: true,
+  };
+}
+
+/** A player's ball found the bird: pay the hit, and ashes when it is spent. */
+function damagePhoenix(room, shooterId) {
+  const phoenix = room.phoenix;
+  if (!phoenix || phoenix.state !== 'aloft') {
+    return;
+  }
+  phoenix.health = Math.max(0, phoenix.health - HIT_DAMAGE);
+  const shooter = room.players.get(shooterId);
+  if (phoenix.health === 0) {
+    phoenix.state = 'ashes';
+    phoenix.atTick = room.tick;
+    if (shooter) {
+      shooter.player.score += PHOENIX_WRECK_POINTS;
+      shooter.hits = (shooter.hits ?? 0) + 1;
+      // Its own counter: wrecking the room's foe is not wrecking a driver, and a
+      // leaderboard that added them would flatter whoever farmed the bird.
+      shooter.foeWrecks = (shooter.foeWrecks ?? 0) + 1;
+    }
+    return;
+  }
+  if (shooter) {
+    shooter.player.score += POINTS_PER_HIT;
+    shooter.hits = (shooter.hits ?? 0) + 1;
+  }
+}
+
 /** Advance every ball, break the ones that hit, drop the ones that land. */
 export function stepShots(room, dt, nowMs) {
   const tick = room.tick;
@@ -458,7 +829,15 @@ export function stepShots(room, dt, nowMs) {
     ball.altitude += ball.up * dt;
     ball.up -= SHOT_GRAVITY_MPS2 * dt;
     let hit = null;
-    if (ball.altitude >= -0.3) {
+    // The bird's own balls start inside its body; a ball cannot hit the thing
+    // that spat it.
+    if (ball.altitude >= -0.3 && ball.shooter !== PHOENIX_ID && room.phoenix?.state === 'aloft') {
+      const away = distanceM(ball.lat, ball.lon, room.phoenix.lat, room.phoenix.lon);
+      if (away <= PHOENIX_RADIUS_M) {
+        hit = PHOENIX_ID;
+      }
+    }
+    if (ball.altitude >= -0.3 && !hit) {
       let nearest = SHOT_HIT_RADIUS_M;
       for (const [id, live] of room.players) {
         if (id === ball.shooter || live.deadAtMs !== null) {
@@ -491,18 +870,35 @@ export function stepShots(room, dt, nowMs) {
     if (!victimId) {
       continue;
     }
+    if (victimId === PHOENIX_ID) {
+      // No splat: paint in mid-air is not a thing the page can draw, and the
+      // scoreboard's health bar is the feedback that matters.
+      damagePhoenix(room, shooterId);
+      continue;
+    }
     const victim = room.players.get(victimId);
     if (!victim) {
       continue;
     }
-    victim.player.health = Math.max(0, victim.player.health - HIT_DAMAGE);
+    const fromFoe = shooterId === PHOENIX_ID;
+    victim.player.health = Math.max(0, victim.player.health - (fromFoe ? PHOENIX_SHOT_DAMAGE : HIT_DAMAGE));
     const wrecked = victim.player.health === 0;
     if (wrecked) {
       victim.deadAtMs = nowMs;
     }
-    const shooter = room.players.get(shooterId);
-    if (shooter) {
-      shooter.player.score += POINTS_PER_HIT + (wrecked ? POINTS_PER_WRECK : 0);
+    if (fromFoe) {
+      // The whole point of the foe: being hit by it COSTS a point. It cannot go
+      // below zero, because a beginner should not be punished into the floor.
+      victim.player.score = Math.max(0, victim.player.score - PHOENIX_POINT_PENALTY);
+    } else {
+      const shooter = room.players.get(shooterId);
+      if (shooter) {
+        shooter.player.score += POINTS_PER_HIT + (wrecked ? POINTS_PER_WRECK : 0);
+        shooter.hits = (shooter.hits ?? 0) + 1;
+        if (wrecked) {
+          shooter.wrecks = (shooter.wrecks ?? 0) + 1;
+        }
+      }
     }
     room.splats.push({ id: shotId, shooter: shooterId, victim: victimId, lat, lon, atTick: tick });
   }
@@ -540,13 +936,25 @@ export function updateCheckpoints(room) {
   }
 }
 
-/** One fixed 50 ms step of the whole room. */
-export function stepRoom(room, nowMs) {
+/**
+ * One fixed 50 ms step of the whole room.
+ *
+ * `onRemoved` is how a host hears about an eviction: the player record leaves
+ * the room here, and the last of its session has to be reported before the
+ * record is gone. A test calls this with two arguments and pays nothing.
+ */
+export function stepRoom(room, nowMs, onRemoved = null) {
   room.tick += 1;
   const dt = TICK_MS / 1000;
   for (const [id, live] of room.players) {
+    // Play is credited up to the last CONTACT, not to now: a laptop that fell
+    // asleep or a socket that died still occupies its car for the 15 s grace
+    // window, and that is not time anybody spent driving. The page sends an
+    // input every 33 ms, so an active car loses at most one interval.
+    accruePlay(live, Math.min(nowMs, live.lastSeenMs));
     if (nowMs - live.lastSeenMs > GRACE_MS) {
       room.players.delete(id);
+      onRemoved?.(id, live);
     }
   }
   for (const live of room.players.values()) {
@@ -595,6 +1003,7 @@ export function stepRoom(room, nowMs) {
     live.player.speedMph = speed;
   }
   updateCheckpoints(room);
+  stepPhoenix(room, dt);
   fireShots(room);
   stepShots(room, dt, nowMs);
 }
@@ -614,6 +1023,10 @@ export function snapshot(room) {
         right.lap - left.lap ||
         (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
     );
+  const foe = phoenixRow(room);
+  if (foe) {
+    players.push(foe);
+  }
   return {
     kind: 'snapshot',
     tick: room.tick,
@@ -675,10 +1088,12 @@ export function statusBody(room) {
  * player.
  */
 export class RoomHub {
-  constructor({ tickMs = TICK_MS, now = Date.now, room = createRoom() } = {}) {
+  constructor({ tickMs = TICK_MS, now = Date.now, room = createRoom(), stats = null } = {}) {
     this.tickMs = tickMs;
     this.now = now;
     this.room = room;
+    /** A `StatsStore`, or null for a room whose host keeps no record. */
+    this.stats = stats;
     this.listeners = new Set();
     this.timer = null;
     /** The route array the last message carried: never send one twice. */
@@ -699,10 +1114,18 @@ export class RoomHub {
       clearInterval(this.timer);
       this.timer = null;
     }
+    // Whatever the room knows right now is the last chance to write it down:
+    // a SIGTERM must not throw away a session that is still being driven.
+    const nowMs = this.now();
+    for (const live of this.room.players.values()) {
+      accruePlay(live, nowMs);
+      this.flushPlayer(live);
+    }
+    this.stats?.close?.();
   }
 
   tick() {
-    stepRoom(this.room, this.now());
+    stepRoom(this.room, this.now(), (_id, live) => this.flushPlayer(live));
     const body = this.snapshotJson();
     for (const listener of this.listeners) {
       try {
@@ -718,8 +1141,8 @@ export class RoomHub {
     return () => this.listeners.delete(listener);
   }
 
-  enter(join) {
-    return enter(this.room, join, this.now());
+  enter(join, key = null) {
+    return enter(this.room, join, this.now(), key);
   }
 
   input(id, message) {
@@ -728,6 +1151,25 @@ export class RoomHub {
 
   leave(id) {
     leave(this.room, id, this.now());
+    this.flushPlayer(this.room.players.get(id));
+  }
+
+  /**
+   * Report the part of a session that has not been reported yet.
+   *
+   * Called on leave, on eviction, on shutdown — all of which can happen twice
+   * for one car, which is why the report is a delta and `reported` is advanced
+   * whether or not the store accepted it: a broken disk must not turn one
+   * evening into two on the next successful write.
+   */
+  flushPlayer(live) {
+    if (!live || !this.stats) {
+      return;
+    }
+    const now = sessionOf(live);
+    const pending = pendingSession(live, now);
+    live.reported = now;
+    this.stats.record(pending);
   }
 
   /**
@@ -763,8 +1205,12 @@ export class RoomHub {
  * `open`), and everything after it is input or leave. The hello carries the
  * room's current world — cars AND route, so a joiner draws the street and the
  * other cars before the next tick — and no later message repeats the route.
+ *
+ * `keyOf(request)` is the host's identity read (a cookie, in `server.mjs`), and
+ * it is deliberately not part of the wire: the page sends a name, and who it is
+ * is the host's answer, not the page's claim.
  */
-export function attachRoom(server, hub, { path = '/room' } = {}) {
+export function attachRoom(server, hub, { path = '/room', keyOf = null } = {}) {
   // Attaching a room RUNS it. A host that mounts a room and forgets this one
   // line seats every joiner and then never sends a snapshot — a lobby that
   // looks connected and cannot move a car. `start()` is idempotent.
@@ -780,7 +1226,7 @@ export function attachRoom(server, hub, { path = '/room' } = {}) {
       socket.destroy();
       return;
     }
-    const state = { id: null, unsubscribe: null, welcomed: false };
+    const state = { id: null, unsubscribe: null, welcomed: false, windowStartMs: 0, inputs: 0 };
     const connection = acceptWebSocket(request, socket, {
       onText: (text) => {
         let message;
@@ -794,7 +1240,7 @@ export function attachRoom(server, hub, { path = '/room' } = {}) {
             connection.close(1008, 'join first');
             return;
           }
-          const entered = hub.enter(message);
+          const entered = hub.enter(message, keyOf ? keyOf(request) : null);
           if (!entered) {
             connection.close(1013, 'the room is full');
             return;
@@ -813,6 +1259,20 @@ export function attachRoom(server, hub, { path = '/room' } = {}) {
           return;
         }
         if (message?.kind === 'input') {
+          // A socket that talks faster than four times the page's own pace is
+          // not a page. Closing it is the least disruptive answer: dropping the
+          // messages instead would leave a client that looks connected and
+          // never moves, which is harder to understand than a disconnect.
+          const nowMs = hub.now();
+          if (nowMs - state.windowStartMs >= INPUT_WINDOW_MS) {
+            state.windowStartMs = nowMs;
+            state.inputs = 0;
+          }
+          state.inputs += 1;
+          if (state.inputs > INPUTS_PER_WINDOW) {
+            connection.close(1008, 'too many inputs');
+            return;
+          }
           hub.input(state.id, message);
         } else if (message?.kind === 'leave') {
           hub.leave(state.id);

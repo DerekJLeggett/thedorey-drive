@@ -508,10 +508,28 @@
         }
 
         @if (sequence().length) {
-          @if (multiplayer.players().length) {
+          <!-- The foe gets its OWN bar. It is not a player: counting it as one
+               made a solo room read "2 players", and a health bar in the list
+               beside the drivers would imply you can race it. -->
+          @if (foe(); as boss) {
+            <aside class="drive-boss" aria-label="Phoenix">
+              <strong>🔥 The phoenix is aloft</strong>
+              <span class="drive-boss__health" [title]="boss.health + '% of its paint left'">
+                <span
+                  class="drive-boss__health-fill"
+                  [style.width.%]="healthPercent(boss)"
+                ></span>
+              </span>
+              <p class="drive-boss__rule">
+                Paint it apart together — every hit it lands takes a point from you.
+              </p>
+            </aside>
+          }
+          @if (roomPlayers().length) {
             <aside class="drive-scoreboard" aria-label="Free-for-all scoreboard">
-              <strong>Free for all · {{ multiplayer.players().length }} players</strong>
-              @for (player of multiplayer.players(); track player.id; let index = $index) {
+              <strong>Free for all · {{ roomPlayers().length }}
+                {{ roomPlayers().length === 1 ? 'player' : 'players' }}</strong>
+              @for (player of roomPlayers(); track player.id; let index = $index) {
                 <div
                   [class.drive-scoreboard__self]="player.id === multiplayer.playerId()"
                   [attr.data-health]="player.health"

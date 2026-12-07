@@ -68,10 +68,51 @@ export interface VehicleMesh {
   indices: Uint16Array;
 }
 
+/**
+ * A blob shadow, welded onto the car's own mesh.
+ *
+ * The layer has no blending and this is the cheapest way to ground a car: four
+ * vertices at the road, a near-black palette entry, drawn in the same call as
+ * the body. It is not a shadow — it cannot soften its edge — but at the chase
+ * camera a car with a dark patch under it reads as sitting on the asphalt, and
+ * one without reads as a sticker pasted over the street.
+ *
+ * It travels as part of the DETAIL mesh only: beyond `CAR_DETAIL_PIXELS` the
+ * patch is a pixel and the simple tier has nothing to ground.
+ */
+const SHADOW_PARTS = {
+  positions: [-0.42, -0.56, 0.012, 0.42, -0.56, 0.012, 0.42, 0.56, 0.012, -0.42, 0.56, 0.012],
+  normal: [0, 0, 1],
+  colour: [14, 16, 20],
+};
+
+/** The baked saloon plus the blob under it, as one buffer set. */
+function withBlobShadow(baked: VehicleMesh): VehicleMesh {
+  const base = baked.positions.length / 3;
+  const positions = new Float32Array(baked.positions.length + SHADOW_PARTS.positions.length);
+  positions.set(baked.positions, 0);
+  positions.set(SHADOW_PARTS.positions, baked.positions.length);
+  const normals = new Float32Array(baked.normals.length + 12);
+  normals.set(baked.normals, 0);
+  for (let corner = 0; corner < 4; corner += 1) {
+    normals.set(SHADOW_PARTS.normal, baked.normals.length + corner * 3);
+  }
+  const colours = new Uint8Array(baked.colours.length + 12);
+  colours.set(baked.colours, 0);
+  for (let corner = 0; corner < 4; corner += 1) {
+    colours.set(SHADOW_PARTS.colour, baked.colours.length + corner * 3);
+  }
+  const indices = new Uint16Array(baked.indices.length + 6);
+  indices.set(baked.indices, 0);
+  // Counter-clockwise seen from above, so the quad's +z normal is the one lit.
+  indices.set([base, base + 1, base + 2, base, base + 2, base + 3], baked.indices.length);
+  return { positions, normals, colours, indices };
+}
+
 /** The car mesh: one unit long along y, nose at -1, wheels at z = 0. */
 export function vehicleMesh(): VehicleMesh {
   const baked = kenneySedan();
-  return {
+  return withBlobShadow({
     positions: baked.positions,
     // The bake packs normals as signed bytes, which is more precision than a
     // Lambert term at this size can show. They are widened once here so every
@@ -86,7 +127,74 @@ export function vehicleMesh(): VehicleMesh {
       Math.max(0, Math.min(255, Math.round(value))),
     ),
     indices: baked.indices,
+  });
+}
+
+/**
+ * The far car: five boxes and a palette, 114 vertices instead of 3,184.
+ *
+ * The saloon is 2,032 triangles. Below `CAR_DETAIL_PIXELS` on screen the whole
+ * body is smaller than its own door handle, and the GPU is asked to shade every
+ * one of those triangles for a shape nobody can resolve — at a 4.6 m car and
+ * 0.5 m per pixel that is nine pixels of car. This tier keeps the silhouette
+ * (body, cabin, two wheel bars, tail lights) so a distant car still reads as a
+ * car, and drops everything that only exists when a person is standing next to
+ * it.
+ *
+ * Colours follow the same palette contract as the bake: white body so the
+ * player's paint tints it, dark glass and tyres, red lights.
+ */
+const SIMPLE_PARTS: readonly (BoxPart & { rgb: readonly [number, number, number] })[] = [
+  { center: [0, 0, 0.22], size: [0.46, 0.9, 0.2], rgb: [255, 255, 255] },
+  { center: [0, 0.04, 0.42], size: [0.4, 0.38, 0.2], rgb: [82, 98, 118] },
+  { center: [0, -0.3, 0.08], size: [0.5, 0.18, 0.16], rgb: [32, 34, 40] },
+  { center: [0, 0.32, 0.08], size: [0.5, 0.18, 0.16], rgb: [32, 34, 40] },
+  { center: [0, 0.46, 0.3], size: [0.34, 0.05, 0.1], rgb: [190, 55, 55] },
+];
+
+export function simpleVehicleMesh(): VehicleMesh {
+  const parts = SIMPLE_PARTS.map(({ center, size }) => ({ center, size }));
+  const mesh = aircraftMesh(parts);
+  // `aircraftMesh` emits six faces of four vertices per box, in part order.
+  const colours = new Uint8Array(SIMPLE_PARTS.length * 24 * 3);
+  SIMPLE_PARTS.forEach((part, index) => {
+    for (let vertex = 0; vertex < 24; vertex += 1) {
+      colours.set(part.rgb, (index * 24 + vertex) * 3);
+    }
+  });
+  return {
+    positions: mesh.positions,
+    normals: mesh.normals,
+    colours,
+    indices: mesh.indices,
   };
+}
+
+/**
+ * How many screen pixels of car are worth 2,032 triangles.
+ *
+ * MEASURED on the chase camera (this page at zoom 16.2, pitched 60°): the car at
+ * the bottom of the frame is ~90 px long and one 200 m up the road is ~12 px.
+ * Twenty-four pixels is the point where a door line is still a line rather than
+ * aliasing; below it the box body is indistinguishable from the bake.
+ */
+export const CAR_DETAIL_PIXELS = 24;
+
+/**
+ * Which car mesh this frame should draw.
+ *
+ * A pure function of the car's length and the camera's scale, so the choice can
+ * be checked without a browser: the caller measures metres-per-pixel ONCE per
+ * frame (a `map.project` a car is not worth) and passes it in.
+ */
+export function carTier(
+  lengthMetres: number,
+  metresPerPixel: number,
+): 'detail' | 'simple' {
+  const length =
+    Number.isFinite(lengthMetres) && lengthMetres > 0 ? lengthMetres : VEHICLE_LENGTH_M;
+  const scale = Number.isFinite(metresPerPixel) && metresPerPixel > 0 ? metresPerPixel : 0.05;
+  return length / scale >= CAR_DETAIL_PIXELS ? 'detail' : 'simple';
 }
 
 /**
