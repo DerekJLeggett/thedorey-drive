@@ -691,6 +691,18 @@ interface Vehicle3dState {
   uModel: WebGLUniformLocation | null;
   uColor: WebGLUniformLocation | null;
   uLight: WebGLUniformLocation | null;
+  /**
+   * The view matrix's three rows (3 × 4), or null while the projection could
+   * not be decomposed.
+   *
+   * Models are drawn in the camera's frame: this is the rotation that takes a
+   * mercator direction into view space, plus the translation that turns an
+   * absolute placement into one measured from the camera (see
+   * `setVehicleModel`). It exists because a metre-scale vertex added to a
+   * million-unit translation is below float32's resolution — at an inspection
+   * zoom that tore a 4.6 m car into a few triangles.
+   */
+  view: Float64Array | null;
   /** 1 draws a body at its own colour on every face: paint is not a lit box. */
   uUnlit: WebGLUniformLocation | null;
   /** 1 draws uColor * aColor (a car), 0 draws uColor alone. */
@@ -7033,10 +7045,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         // as a bare argument: `defaultProjectionData.mainMatrix` is the mercator
         // projection a custom layer that only supports mercator needs.
         render: (gl, input) => {
-          this.renderVehicleModels(
-            gl as WebGLRenderingContext,
-            input.defaultProjectionData.mainMatrix as number[],
-          );
+          this.renderVehicleModels(gl as WebGLRenderingContext, input);
         },
         onRemove: () => {
           this.disposeVehicle3d();
@@ -7234,6 +7243,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         uModel: gl.getUniformLocation(program, 'uModel'),
         uColor: gl.getUniformLocation(program, 'uColor'),
         uLight: gl.getUniformLocation(program, 'uLight'),
+        view: null,
         uUnlit: gl.getUniformLocation(program, 'uUnlit'),
         uVertexColor: gl.getUniformLocation(program, 'uVertexColor'),
         players: [],
@@ -7587,13 +7597,114 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
    */
   /**
    * Upload one mesh's placement for the next draw call.
+   *
+   * The placements this page builds are absolute mercator transforms, and the
+   * GPU cannot add a 1e-8-scale vertex to a 1e6-scale translation in float32:
+   * the low bits go, and an inspected car loses its panels (a bug found by
+   * `?inspect=1`). With a view matrix in hand the placement is rewritten in the
+   * camera's own frame — rotation applied, translation measured from the eye —
+   * so what the GPU adds is a few metres to a few metres.
    */
   private setVehicleModel(
     gl: WebGLRenderingContext,
     state: Vehicle3dState,
     model: Float32Array,
   ): void {
-    gl.uniformMatrix4fv(state.uModel, false, model);
+    const view = state.view;
+    if (!view) {
+      gl.uniformMatrix4fv(state.uModel, false, model);
+      return;
+    }
+    const out = new Float32Array(16);
+    for (let column = 0; column < 3; column += 1) {
+      const x = model[column * 4];
+      const y = model[column * 4 + 1];
+      const z = model[column * 4 + 2];
+      out[column * 4] = view[0] * x + view[1] * y + view[2] * z;
+      out[column * 4 + 1] = view[4] * x + view[5] * y + view[6] * z;
+      out[column * 4 + 2] = view[8] * x + view[9] * y + view[10] * z;
+    }
+    const x = model[12];
+    const y = model[13];
+    const z = model[14];
+    out[12] = view[0] * x + view[1] * y + view[2] * z + view[3];
+    out[13] = view[4] * x + view[5] * y + view[6] * z + view[7];
+    out[14] = view[8] * x + view[9] * y + view[10] * z + view[11];
+    out[15] = 1;
+    gl.uniformMatrix4fv(state.uModel, false, out);
+  }
+
+  /**
+   * Split this frame's world-to-clip matrix into the projection and the view.
+   *
+   * MapLibre hands the custom layer a product (and, in v6, the projection it
+   * used). A perspective projection has four non-zero cells, so the view falls
+   * out of the product by division — no inversion, and no float32 cancellation:
+   * the recovered translation is the camera's own position to double precision.
+   * The projection is rebuilt from `fov`/`nearZ`/`farZ` and checked against the
+   * one MapLibre handed over; a projection that does not match (a globe, a
+   * future renderer) keeps the absolute product and the previous behaviour.
+   */
+  private vehicleProjection(
+    gl: WebGLRenderingContext,
+    input: maplibregl.CustomRenderMethodInput,
+  ): { matrix: Float32Array; light: Float32Array; view: Float64Array | null } {
+    const absolute = new Float32Array(
+      input.defaultProjectionData.mainMatrix as unknown as ArrayLike<number>,
+    );
+    const worldLight = new Float32Array([0.45, 0.35, 0.82]);
+    const fallback = { matrix: absolute, light: worldLight, view: null };
+    const projection = input.projectionMatrix as unknown as ArrayLike<number>;
+    const width = gl.drawingBufferWidth;
+    const height = gl.drawingBufferHeight;
+    const near = input.nearZ;
+    const far = input.farZ;
+    if (!(width > 0) || !(height > 0) || !(input.fov > 0) || !(far > near)) {
+      return fallback;
+    }
+    const aspect = width / height;
+    const focal = 1 / Math.tan(input.fov / 2);
+    const alpha = focal / aspect;
+    const depth = (far + near) / (near - far);
+    const offset = (2 * far * near) / (near - far);
+    const expected = [
+      alpha, 0, 0, 0,
+      0, focal, 0, 0,
+      0, 0, depth, -1,
+      0, 0, offset, 0,
+    ];
+    for (let index = 0; index < 16; index += 1) {
+      if (!(Math.abs(expected[index] - projection[index]) < 1e-3)) {
+        return fallback;
+      }
+    }
+    const main = input.defaultProjectionData.mainMatrix as unknown as ArrayLike<number>;
+    const row = (r: number): number[] => [main[r], main[4 + r], main[8 + r], main[12 + r]];
+    const first = row(0).map((value) => value / alpha);
+    const second = row(1).map((value) => value / focal);
+    const third = row(3).map((value) => -value);
+    const fourth = row(2).map((value, index) => (value - depth * third[index]) / offset);
+    // A rigid view ends in (0, 0, 0, 1); anything else is not a view matrix.
+    if (
+      Math.abs(fourth[0]) > 1e-3 ||
+      Math.abs(fourth[1]) > 1e-3 ||
+      Math.abs(fourth[2]) > 1e-3 ||
+      Math.abs(fourth[3] - 1) > 1e-3
+    ) {
+      return fallback;
+    }
+    const view = new Float64Array(12);
+    for (let index = 0; index < 4; index += 1) {
+      view[index] = first[index];
+      view[4 + index] = second[index];
+      view[8 + index] = third[index];
+    }
+    const light = new Float32Array([
+      view[0] * 0.45 + view[1] * 0.35 + view[2] * 0.82,
+      view[4] * 0.45 + view[5] * 0.35 + view[6] * 0.82,
+      view[8] * 0.45 + view[9] * 0.35 + view[10] * 0.82,
+    ]);
+    return { matrix: new Float32Array(expected), light, view };
   }
 
   /**
@@ -7636,7 +7747,10 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     gl.uniform1f(state.uVertexColor, on ? 1 : 0);
   }
 
-  private renderVehicleModels(gl: WebGLRenderingContext, matrix: number[]): void {
+  private renderVehicleModels(
+    gl: WebGLRenderingContext,
+    input: maplibregl.CustomRenderMethodInput,
+  ): void {
     const state = this.vehicle3d;
     if (
       !state ||
@@ -7655,8 +7769,13 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
 
-    gl.uniformMatrix4fv(state.uMatrix, false, matrix);
-    gl.uniform3f(state.uLight, 0.45, 0.35, 0.82);
+    const frame = this.vehicleProjection(gl, input);
+    // Paint is sized from the ABSOLUTE product, which is still the matrix a
+    // point on the map projects through; the model matrices use the frame.
+    const absolute = input.defaultProjectionData.mainMatrix as unknown as number[];
+    gl.uniformMatrix4fv(state.uMatrix, false, frame.matrix);
+    gl.uniform3fv(state.uLight, frame.light);
+    state.view = frame.view;
     // Cars, props and the roof marker are SHADED boxes; the paint block below
     // turns this off so a shot keeps its own colour on every face.
     gl.uniform1f(state.uUnlit, 0);
@@ -7982,7 +8101,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         const ball = sizedBallMetres(
           PAINTBALL_PIXELS,
           this.matrixMetresPerPixel(
-            matrix,
+            absolute,
             shot.lat,
             shot.lon,
             shotAltitude,
@@ -8056,7 +8175,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         const splat = sizedSplatMetres(
           length,
           this.matrixMetresPerPixel(
-            matrix,
+            absolute,
             spot.lat,
             spot.lon,
             spotAltitude,

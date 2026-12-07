@@ -4428,33 +4428,38 @@ export function facadePatternImage(night = false, variant: 0 | 1 = 0): RgbaImage
   };
   // Two stones, one grid. The brick variant is the same building stock in a
   // warmer clay, so the two halves of a street do not read as one wall.
+  // Warm sandstone, not clay: a brick red wall at this scale reads as a colour
+  // the street is painted rather than as a different building material.
   const floorStone: [number, number, number, number] = night
     ? brick
-      ? [38, 32, 28, 255]
-      : [44, 46, 52, 255]
+      ? [52, 46, 40, 255]
+      : [52, 54, 60, 255]
     : brick
-      ? [86, 70, 58, 255]
+      ? [88, 78, 68, 255]
       : [91, 99, 108, 255];
   const mullionStone: [number, number, number, number] = night
     ? brick
-      ? [54, 46, 40, 255]
-      : [58, 60, 66, 255]
+      ? [74, 66, 58, 255]
+      : [70, 72, 78, 255]
     : brick
-      ? [112, 92, 76, 255]
+      ? [116, 102, 88, 255]
       : [121, 126, 130, 255];
+  // The night stone is lifted off black on purpose: at map scale a wrapped
+  // texture is all a wall shows, and masonry too dark to see makes the two
+  // stones one, and the window grid a field of flecks.
   const wallStoneLight: [number, number, number, number] = night
     ? brick
-      ? [84, 68, 56, 255]
-      : [78, 80, 86, 255]
+      ? [112, 100, 88, 255]
+      : [98, 100, 106, 255]
     : brick
-      ? [186, 148, 124, 255]
+      ? [188, 170, 152, 255]
       : [194, 186, 173, 255];
   const wallStoneDark: [number, number, number, number] = night
     ? brick
-      ? [70, 56, 46, 255]
-      : [66, 68, 74, 255]
+      ? [96, 86, 76, 255]
+      : [84, 86, 92, 255]
     : brick
-      ? [164, 128, 106, 255]
+      ? [170, 150, 132, 255]
       : [174, 166, 153, 255];
   for (let y = 0; y < height; y += 1) {
     for (let x = 0; x < width; x += 1) {
