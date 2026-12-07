@@ -15,6 +15,7 @@ import * as maplibregl from 'maplibre-gl';
 import type { FeatureCollection, Point, Polygon } from 'geojson';
 
 import type { StreetImage } from '../../models/mapillary.model';
+import { BattleVoiceService } from '../../services/battle-voice.service';
 import { DRIVE_BACKEND, provideDriveBackend } from '../../services/drive-backend';
 import type { DriveBackend } from '../../services/drive-backend';
 import { GamepadService } from '../../services/gamepad.service';
@@ -878,6 +879,8 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   private readonly backend: DriveBackend = inject(DRIVE_BACKEND);
   private readonly gamepadService = inject(GamepadService);
   readonly multiplayer = inject(MultiplayerService);
+  /** The spoken battle assistant: questions, answers and hit callouts. */
+  readonly battle = inject(BattleVoiceService);
 
   @ViewChild('stage') private stage?: ElementRef<HTMLElement>;
   @ViewChild('cityMap') private cityMapHost?: ElementRef<HTMLElement>;
@@ -2287,6 +2290,14 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       event.preventDefault();
       event.stopPropagation();
       this.fire.set(true);
+      return;
+    }
+    // V asks the battle assistant, but only in a room: outside one there is no
+    // fight to describe and the press would open a microphone for nothing.
+    if (event.key.toLowerCase() === 'v' && this.multiplayer.playerId()) {
+      event.preventDefault();
+      event.stopPropagation();
+      void this.battle.ask();
       return;
     }
     const pad = KEY_CONTROL[event.key];

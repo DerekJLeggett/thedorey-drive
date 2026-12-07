@@ -932,10 +932,96 @@
       <div class="drive-actions">
         @if (controllerName(); as controller) {
           <span class="drive-controller" role="status">🎮 {{ controller }} connected</span>
-        } @else {
+        }         @else {
           <span class="drive-controller drive-controller--off">
             🎮 Connect a gamepad and press any button
           </span>
+        }
+        @if (multiplayer.playerId()) {
+          <!-- Talking to the car while being painted: one press hears one
+               question and the room's own numbers answer it. Beside Stop
+               rather than over the pads, so a thumb on the wheel never opens
+               the microphone by accident. -->
+          <div class="drive-radio" aria-label="Battle assistant">
+            <button
+              type="button"
+              class="drive-btn drive-radio__ask"
+              id="drive-radio-ask"
+              [class.drive-btn--go]="battle.listening()"
+              [disabled]="battle.listening() || battle.transcribing() || !battle.canAsk()"
+              (click)="battle.ask()"
+              [attr.aria-label]="
+                battle.listening()
+                  ? 'Listening for a battle question'
+                  : battle.canAsk()
+                    ? 'Ask the battle assistant'
+                    : 'Voice questions are not available in this browser'
+              "
+              [title]="
+                battle.canAsk()
+                  ? 'Ask about the battle: status, score, who is near, who hit me, phoenix. V asks too.'
+                  : 'Voice questions need Chrome or Edge; the alerts still speak.'
+              "
+            >
+              🎙
+              @if (battle.listening()) {
+                Listening…
+              } @else if (battle.transcribing()) {
+                Thinking…
+              } @else {
+                Voice
+              }
+            </button>
+            <button
+              type="button"
+              class="drive-btn drive-radio__alerts"
+              id="drive-radio-alerts"
+              [attr.aria-pressed]="!battle.alertsMuted()"
+              [attr.aria-label]="
+                battle.alertsMuted() ? 'Battle alerts are off' : 'Battle alerts are on'
+              "
+              [title]="
+                battle.alertsMuted()
+                  ? 'Turn the spoken battle alerts back on'
+                  : 'Mute the spoken battle alerts'
+              "
+              (click)="battle.toggleAlerts()"
+            >
+              {{ battle.alertsMuted() ? '🔇' : '🔊' }}
+            </button>
+            @if (battle.canListen()) {
+              <!-- Hands-free on the hosted page: the press opens the continuous
+                   listener, and only "Hey Dorey" (or a follow-up inside its
+                   window) is answered. Off by default — a microphone that
+                   opens itself is not a drive feature. -->
+              <button
+                type="button"
+                class="drive-btn drive-radio__wake"
+                id="drive-radio-wake"
+                [class.drive-btn--go]="battle.handsFree()"
+                [attr.aria-pressed]="battle.handsFree()"
+                [attr.aria-label]="
+                  battle.handsFree()
+                    ? 'Hands-free is on — stop listening for Hey Dorey'
+                    : 'Listen for Hey Dorey'
+                "
+                [title]="
+                  battle.handsFree()
+                    ? 'Stop the always-on listener'
+                    : 'Hands-free: say “Hey Dorey”, then a battle question'
+                "
+                (click)="battle.toggleHandsFree()"
+              >
+                👂 Wake
+              </button>
+            }
+            @if (battle.lastHeard(); as heard) {
+              <p class="drive-radio__heard">Heard “{{ heard }}”</p>
+            }
+            @if (battle.lastAnswer(); as answer) {
+              <p class="drive-radio__answer" role="status">{{ answer }}</p>
+            }
+          </div>
         }
         <button type="button" class="drive-btn" [disabled]="!running()" (click)="stopDrive()">
           ⏹ Stop

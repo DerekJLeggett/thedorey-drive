@@ -1438,6 +1438,46 @@
   margin-top: 0.6rem;
 }
 
+/* The spoken battle assistant: a press, a question, and the room's answer. */
+.drive-radio {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.4rem;
+  max-width: min(24rem, calc(100vw - 2rem));
+}
+
+.drive-radio__heard {
+  flex-basis: 100%;
+  margin: 0;
+  color: #94a3b8;
+  font-size: 0.7rem;
+  text-align: right;
+}
+
+.drive-radio__answer {
+  flex-basis: 100%;
+  margin: 0;
+  padding: 0.4rem 0.55rem;
+  border: 1px solid rgba(125, 211, 252, 0.5);
+  border-radius: 0.4rem;
+  background: rgba(7, 11, 18, 0.88);
+  color: #e0f2fe;
+  font-size: 0.74rem;
+  line-height: 1.45;
+  text-align: left;
+}
+
+/* On a phone the answer is spoken and the pads own the bottom of the screen;
+   a transcript over a thumb is worse than none. */
+@media (max-width: 700px) {
+  .drive-radio__heard,
+  .drive-radio__answer {
+    display: none;
+  }
+}
+
 .drive-controller {
   display: inline-flex;
   align-items: center;
