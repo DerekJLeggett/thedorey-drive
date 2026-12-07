@@ -4493,20 +4493,31 @@ export function facadePatternImage(
   for (let y = 0; y < height; y += 1) {
     for (let x = 0; x < width; x += 1) {
       const floor = Math.floor(y / 16);
-      const column = Math.floor(x / 16);
-      const frame = x % 16 === 0 || x % 16 === 15 || y % 16 === 0;
+      // Each material has a rhythm of its own. A curtain wall is a 32 px bay of
+      // ribbon glazing; sandstone is a tall punched window between piers; and
+      // concrete keeps the plain square. Colour alone made three materials look
+      // like one wall relit.
+      const bay = glass ? 32 : 16;
+      const column = Math.floor(x / bay);
+      const across = x % bay;
+      const frame = across === 0 || across === bay - 1 || y % 16 === 0;
       // A floor line is darker than an upright mullion, by day and by night.
       const floorLine = y % 16 === 0;
-      // A curtain wall is mostly glass: the pane runs to the mullions and
-      // stops one row short of the slab.
       const pane = glass
-        ? x % 16 >= 2 && x % 16 <= 13 && y % 16 >= 2 && y % 16 <= 13
-        : x % 16 >= 4 && x % 16 <= 11 && y % 16 >= 4 && y % 16 <= 11;
+        ? across >= 1 && across <= bay - 2 && y % 16 >= 2 && y % 16 <= 13
+        : material === 'sandstone'
+          ? across >= 5 && across <= 10 && y % 16 >= 3 && y % 16 <= 12
+          : across >= 4 && across <= 11 && y % 16 >= 4 && y % 16 <= 11;
       if (frame) {
         pixel(x, y, floorLine ? frameStone : mullionStone);
       } else if (pane) {
-        // After dark three quarters of the windows are lit; by day one in four.
-        const lit = night ? (floor * 3 + column) % 4 !== 1 : (floor + column) % 4 === 0;
+        // After dark three quarters of the windows are lit; by day one in four,
+        // and an office block after hours is one in two.
+        const lit = night
+          ? glass
+            ? (floor + column) % 2 === 0
+            : (floor * 3 + column) % 4 !== 1
+          : (floor + column) % 4 === 0;
         pixel(
           x,
           y,
@@ -4805,8 +4816,10 @@ export function timeOfDayLook(kind: TimeOfDay): TimeOfDayLook {
       sky: {
         'sky-color': '#080e1c',
         'horizon-color': '#25304d',
-        'fog-color': '#0d1424',
-        'fog-ground-blend': 0.9,
+        // Fog this dark swallowed the far buildings whole: a night street has
+        // distance in it, not a wall of black past the next block.
+        'fog-color': '#1d2a44',
+        'fog-ground-blend': 0.82,
         'horizon-fog-blend': 0.2,
         'sky-horizon-blend': 0.55,
         'atmosphere-blend': 0.4,

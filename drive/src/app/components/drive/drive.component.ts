@@ -6667,7 +6667,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     // into a crumpled handful of triangles while the same mesh renders as a
     // saloon at this scale. A 30 m monster has thirty steps across it and reads
     // fine far closer in.
-    const zoom = foe ? 19.2 : 20.2;
+    const zoom = foe ? 19.2 : 22;
     const pitch = foe ? 18 : 32;
     const bearing = (now / 24) % 360;
     map.jumpTo({

@@ -1,0 +1,269 @@
+#!/usr/bin/env node
+/**
+ * A close-up of the drive's car must be ONE silhouette, not a few glass shards.
+ *
+ * The failure this guards against is a float32 one: the model's vertices are a
+ * fraction of a mercator unit and were added to a million-unit translation, so
+ * at an inspection zoom only the largest panels survived. The fix makes the
+ * drawing camera-relative (see `vehicleProjection` in drive.component.ts), and
+ * nothing in a type check can notice the regression: it is a picture.
+ *
+ * So this opens the built page at `?models=1&inspect=1`, waits for the camera
+ * to settle on a car, screenshots the stage, and measures the light-blue car
+ * pixels in the middle:
+ *
+ *   - enough of them (a fragment leaves only a handful),
+ *   - ONE connected component holds almost all of them (a fragment is several),
+ *   - that component is car-sized on screen.
+ *
+ * It decodes the PNG in the same browser rather than shipping an image library.
+ */
+import { createRequire } from 'node:module';
+import { spawn } from 'node:child_process';
+import { writeFile, mkdir } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const require = createRequire(import.meta.url);
+const here = dirname(fileURLToPath(import.meta.url));
+const root = resolve(here, '..');
+
+function loadPlaywright() {
+  const candidates = [
+    'playwright',
+    resolve(root, '../frontend/node_modules/playwright'),
+    resolve(root, 'drive/node_modules/playwright'),
+    process.env.PLAYWRIGHT_MODULE,
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    try {
+      return require(candidate);
+    } catch {
+      // Try the next place a browser might be installed.
+    }
+  }
+  throw new Error(
+    'playwright is not installed: npm i --no-save playwright && npx playwright install chromium',
+  );
+}
+
+const args = process.argv.slice(2);
+const option = (name, fallback) => {
+  const at = args.indexOf(`--${name}`);
+  return at >= 0 && args[at + 1] ? args[at + 1] : fallback;
+};
+
+const base = option('base', 'http://127.0.0.1:8092');
+const out = option('out', resolve(root, 'inspect-check.png'));
+const lat = 33.44821;
+const lon0 = -112.08;
+const lon1 = -112.068;
+const points = [];
+for (let index = 0; index <= 60; index += 1) {
+  points.push({ lat, lon: lon0 + ((lon1 - lon0) * index) / 60 });
+}
+const saved = [
+  {
+    key: '33.448,-112.074',
+    atMs: Date.now(),
+    road: {
+      name: 'Test street',
+      highway: 'residential',
+      points,
+      distanceM: 1110,
+      segments: [{ fromM: 0, name: 'Test street', highway: 'residential' }],
+      startDistanceM: 5,
+      pois: [],
+      green: [],
+      intersections: [],
+      exits: [],
+      furniture: [],
+    },
+  },
+];
+
+let host = null;
+async function startHost() {
+  if (args.includes('--base')) {
+    return;
+  }
+  host = spawn(process.execPath, ['server.mjs'], {
+    cwd: resolve(root, 'host'),
+    env: {
+      ...process.env,
+      PORT: new URL(base).port || '8092',
+      HOST: '127.0.0.1',
+      DRIVE_DIST: '../drive/dist/drive/browser',
+      DRIVE_STATS: '0',
+    },
+    stdio: 'ignore',
+  });
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    try {
+      const answer = await fetch(`${base}/health`);
+      if (answer.ok) return;
+    } catch {
+      // Not up yet.
+    }
+    await new Promise((done) => setTimeout(done, 250));
+  }
+  throw new Error(`the page host never answered on ${base}`);
+}
+
+/** Measure the car in a screenshot, in the browser that took it. */
+async function measure(browser, png) {
+  const page = await browser.newPage({ viewport: { width: 400, height: 300 } });
+  try {
+    return await page.evaluate(async (base64) => {
+      const image = new Image();
+      image.src = `data:image/png;base64,${base64}`;
+      await image.decode();
+      const canvas = document.createElement('canvas');
+      canvas.width = image.width;
+      canvas.height = image.height;
+      const context = canvas.getContext('2d');
+      context.drawImage(image, 0, 0);
+      // The camera centres the car, so the middle half of the stage is the crop.
+      const cropX = Math.round(image.width * 0.25);
+      const cropY = Math.round(image.height * 0.25);
+      const cropWidth = Math.round(image.width * 0.5);
+      const cropHeight = Math.round(image.height * 0.5);
+      const { data } = context.getImageData(cropX, cropY, cropWidth, cropHeight);
+      const mask = new Uint8Array(cropWidth * cropHeight);
+      let pixels = 0;
+      let minX = cropWidth;
+      let maxX = -1;
+      let minY = cropHeight;
+      let maxY = -1;
+      for (let y = 0; y < cropHeight; y += 1) {
+        for (let x = 0; x < cropWidth; x += 1) {
+          const at = (y * cropWidth + x) * 4;
+          const red = data[at];
+          const green = data[at + 1];
+          const blue = data[at + 2];
+          // The saloon is a pale blue-grey panel over dark asphalt: a bright
+          // pixel whose blue leads its red. Beige pavement and white paint do
+          // not qualify, and neither does the road.
+          if (blue > 120 && blue >= red + 10 && green >= red) {
+            mask[y * cropWidth + x] = 1;
+            pixels += 1;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+      // Largest 4-connected component: a whole car is one, a fragment is many.
+      const seen = new Uint8Array(mask.length);
+      const stack = [];
+      let largest = 0;
+      for (let start = 0; start < mask.length; start += 1) {
+        if (!mask[start] || seen[start]) continue;
+        seen[start] = 1;
+        stack.push(start);
+        let size = 0;
+        while (stack.length) {
+          const at = stack.pop();
+          size += 1;
+          const x = at % cropWidth;
+          const y = (at - x) / cropWidth;
+          const neighbours = [
+            [x + 1, y],
+            [x - 1, y],
+            [x, y + 1],
+            [x, y - 1],
+          ];
+          for (const [nx, ny] of neighbours) {
+            if (nx < 0 || ny < 0 || nx >= cropWidth || ny >= cropHeight) continue;
+            const next = ny * cropWidth + nx;
+            if (mask[next] && !seen[next]) {
+              seen[next] = 1;
+              stack.push(next);
+            }
+          }
+        }
+        if (size > largest) largest = size;
+      }
+      return {
+        width: image.width,
+        height: image.height,
+        pixels,
+        largest,
+        share: pixels ? largest / pixels : 0,
+        boxWidth: maxX >= minX ? maxX - minX + 1 : 0,
+        boxHeight: maxY >= minY ? maxY - minY + 1 : 0,
+      };
+    }, png.toString('base64'));
+  } finally {
+    await page.close();
+  }
+}
+
+let browser = null;
+try {
+  await startHost();
+  const { chromium } = loadPlaywright();
+  browser = await chromium.launch({ headless: true });
+  const page = await browser.newPage({
+    viewport: { width: 1200, height: 800 },
+    deviceScaleFactor: 2,
+  });
+  await page.addInitScript(
+    ([road, corner]) => {
+      localStorage.setItem('thedorey.drive.roam', JSON.stringify(road));
+      localStorage.setItem('thedorey.drive.corner', JSON.stringify(corner));
+      localStorage.setItem('thedorey.drive.models', '1');
+    },
+    [saved, { lat: 33.4482, lon: -112.074 }],
+  );
+  await page.goto(`${base}/?models=1&inspect=1`, {
+    waitUntil: 'domcontentloaded',
+    timeout: 90_000,
+  });
+  // The 3D layer exists once the page has painted a frame; the inspection
+  // camera jumps to the car on that same paint.
+  await page.waitForSelector('.drive-stage[data-renderer]', { timeout: 60_000 });
+  await page.waitForFunction(
+    () => (document.querySelector('#drive-hud')?.getAttribute('data-extrusions') ?? '').includes('building-3d'),
+    { timeout: 60_000 },
+  );
+  // Let the chase camera settle and the tiles under the car arrive.
+  await page.waitForTimeout(6000);
+  // A page screenshot with a clip, not an element screenshot: the stage is
+  // redrawn every frame, and Playwright waits for an element to stop moving.
+  const stage = page.locator('.drive-stage');
+  const box = await stage.boundingBox();
+  if (!box) throw new Error('the drive stage has no box');
+  const png = await page.screenshot({ type: 'png', clip: box });
+  await mkdir(dirname(out), { recursive: true });
+  await writeFile(out, png);
+  const metrics = await measure(browser, png);
+  console.log('inspect-check', JSON.stringify({ ...metrics, shot: out }));
+
+  const failures = [];
+  if (metrics.pixels < 60_000) {
+    failures.push(`only ${metrics.pixels} car pixels — the model is not being drawn`);
+  }
+  if (metrics.share < 0.85) {
+    failures.push(
+      `the largest piece is ${(metrics.share * 100).toFixed(1)}% of the car — the model is fragmented`,
+    );
+  }
+  if (metrics.boxWidth < 250 || metrics.boxHeight < 120) {
+    failures.push(`the car's silhouette is ${metrics.boxWidth}x${metrics.boxHeight} px — too small to judge`);
+  }
+  if (failures.length) {
+    console.error('inspect-check: FAIL');
+    for (const failure of failures) console.error(` - ${failure}`);
+    process.exitCode = 1;
+  } else {
+    console.log('inspect-check: OK — one whole car at the inspection zoom');
+  }
+} catch (error) {
+  console.error('inspect-check: error:', error?.message ?? error);
+  process.exitCode = 2;
+} finally {
+  if (browser) await browser.close();
+  if (host) host.kill();
+}

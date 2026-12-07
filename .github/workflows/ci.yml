@@ -133,6 +133,44 @@ jobs:
           path: drive/dist/drive/browser
           retention-days: 14
 
+  inspect:
+    name: Check a close-up model renders whole
+    # The one thing no type check can see: the car at an inspection zoom used
+    # to lose its panels to float32 cancellation. `scripts/inspect-check.mjs`
+    # photographs it and fails on fragments. A browser is downloaded here, so
+    # this job is separate from the page smoke rather than slowing it down.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: drive/package-lock.json
+
+      - name: Build
+        working-directory: drive
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Install a browser
+        working-directory: drive
+        run: |
+          npm i --no-save playwright@1.49.1
+          npx playwright install --with-deps chromium
+
+      - name: The car is one silhouette at the inspection zoom
+        run: node scripts/inspect-check.mjs --out inspect-check.png
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: inspect-check
+          path: inspect-check.png
+          retention-days: 14
+
   deploy:
     name: Deploy to the box
     # A deploy is a push to main that already passed the page and its host, and
