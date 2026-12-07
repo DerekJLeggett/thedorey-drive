@@ -69,6 +69,14 @@ jobs:
           curl -fsS -o /dev/null http://127.0.0.1:8090/drive
           code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8090/nope.txt)
           test "$code" = 404
+          # A request line may be malformed, and it must cost that request only:
+          # `//` and a bad escape once threw out of `new URL` and took the whole
+          # host down. Health afterwards is the assertion that the process lived.
+          code=$(curl --path-as-is -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8090//)
+          test "$code" = 200
+          code=$(curl --path-as-is -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8090/%E0%A4%A')
+          test "$code" = 400
+          curl -fsS http://127.0.0.1:8090/health | grep -q '"ok":true'
           cat host.log
 
       - name: Check the live AZ 511 feed when the key is set

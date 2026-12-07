@@ -218,8 +218,22 @@ function serveStatic(pathname, response) {
 }
 
 const server = createServer(async (request, response) => {
-  const url = new URL(request.url ?? '/', `http://${request.headers.host ?? HOST}`);
-  const pathname = decodeURIComponent(url.pathname);
+  // The request line is whatever the client sent, and two ordinary shapes throw:
+  // `GET // HTTP/1.1` parses as a protocol-relative URL with no host, and a bad
+  // escape (`/%E0`) refuses to decode. Both were an uncaught `TypeError` that
+  // ended the process — measured 2026-12-07, one `curl http://host//` killed the
+  // deployed host and systemd had to restart it. An unreadable request is that
+  // request's 400, never the room's.
+  let url;
+  let pathname;
+  try {
+    url = new URL(request.url ?? '/', `http://${request.headers.host ?? HOST}`);
+    // Repeated slashes are one path: `//config.js` is a page request in HTTP's
+    // grammar, and serving the page for it would be a script answered with HTML.
+    pathname = decodeURIComponent(url.pathname).replace(/\/{2,}/g, '/');
+  } catch {
+    return send(response, 400, 'text/plain; charset=utf-8', 'bad request');
+  }
 
   /**
    * Who this is, for the record — and only the record.
