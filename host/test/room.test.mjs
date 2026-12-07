@@ -9,9 +9,13 @@ import {
   FLY_MIN_ALT_M,
   FLY_PITCH_DEG,
   FLY_START_ALT_M,
+  MATCH_BREAK_TICKS,
+  MATCH_MS,
+  MATCH_TICKS,
   MAX_PLAYERS,
   MAX_SPEED_MPH,
   RoomHub,
+  TICK_MS,
   applyInput,
   bankOf,
   bearingTo,
@@ -22,11 +26,14 @@ import {
   enter,
   interceptSeconds,
   integrateTo,
+  matchRow,
   metresBetween,
   modeOf,
   offset,
+  provideRoute,
   snapshot,
   statusBody,
+  stepMatch,
   stepRoom,
   steerToward,
   trimPitch,
@@ -323,5 +330,130 @@ test('the hub ticks on its own and tells its subscribers once per tick', () => {
   assert.equal(seen[1].tick, 2);
   assert.ok(Math.abs(seen[1].players[0].speedMph - 2) < 1e-9);
   assert.equal(hub.statusJson().includes('A'), true);
+  hub.stop();
+});
+
+test('a match is five minutes, and it ends with the room’s best score named', () => {
+  const room = createRoom();
+  const fast = seat(room, 'Fast', 33.45, -112.07, 90);
+  const slow = seat(room, 'Slow', 33.45, -112.068, 90);
+  assert.equal(room.match.state, 'live');
+  assert.equal(room.match.endsAtTick, MATCH_TICKS, 'five minutes of 50 ms ticks');
+  assert.ok(matchRow(room).remainingMs <= MATCH_MS);
+  // No foe in this test: the phoenix takes a point off whoever it hits, and
+  // this one is about the clock and who the room names, not about the bird.
+  room.route = room.route.slice(0, 2);
+  room.players.get(fast.id).player.score = 7;
+  room.players.get(slow.id).player.score = 2;
+
+  let clock = 1_000;
+  for (let tick = 1; tick < MATCH_TICKS; tick += 1) {
+    clock += TICK_MS;
+    // A real page sends an input every 33 ms; without that a car is evicted
+    // after the 15 s grace and the round ends for want of a player.
+    for (const live of room.players.values()) {
+      live.lastSeenMs = clock;
+    }
+    stepRoom(room, clock);
+  }
+  assert.equal(room.match.state, 'live', 'a tick under five minutes is still the match');
+  assert.ok(matchRow(room).remainingMs > 0);
+
+  clock += TICK_MS;
+  stepRoom(room, clock);
+  assert.equal(room.match.state, 'ended');
+  assert.deepEqual(room.match.winner, { name: 'Fast', score: 7, lap: 0 });
+  assert.equal(matchRow(room).remainingMs, 0);
+});
+
+test('the winner holds the board for the break, then the street is cleared', () => {
+  const room = createRoom();
+  const one = seat(room, 'One', 33.45, -112.07, 90);
+  room.players.get(one.id).player.score = 4;
+  room.tick = MATCH_TICKS;
+  stepMatch(room);
+  assert.equal(room.match.state, 'ended');
+
+  room.tick += MATCH_BREAK_TICKS - 1;
+  stepMatch(room);
+  assert.equal(room.route.length, 3, 'the street is still up during the break');
+  room.tick += 1;
+  stepMatch(room);
+  assert.equal(room.match.state, 'awaiting-map');
+  assert.deepEqual(room.route, []);
+  assert.equal(matchRow(room).winner.name, 'One', 'the winner is still readable between maps');
+});
+
+test('the next street offered starts the next round, and a live street refuses one', () => {
+  const room = createRoom();
+  enter(room, { name: 'A', route: routeOf(3) }, 1_000);
+  assert.equal(provideRoute(room, routeOf(3, 40, -74)), false, 'one street at a time');
+  assert.equal(room.route[0].lat, 33.45);
+
+  room.route = [];
+  room.match.state = 'awaiting-map';
+  assert.equal(provideRoute(room, routeOf(4, 40, -74)), true);
+  assert.equal(room.match.state, 'live');
+  assert.equal(room.match.round, 2);
+  assert.equal(room.route.length, 4);
+  assert.equal(room.route[0].lat, 40);
+
+  const empty = createRoom();
+  assert.equal(provideRoute(empty, [{ lat: 1, lon: 1 }]), false, 'one point is no street');
+  assert.equal(empty.match.state, 'idle');
+});
+
+test('a new round zeroes the board and seats every car on the grid', () => {
+  const room = createRoom();
+  const racer = seat(room, 'Racer', 33.45, -112.05, 270);
+  const live = room.players.get(racer.id);
+  live.player.score = 9;
+  live.player.lap = 2;
+  live.player.health = 34;
+  live.player.speedMph = 80;
+  room.tick = MATCH_TICKS;
+  stepMatch(room);
+  room.tick += MATCH_BREAK_TICKS;
+  stepMatch(room);
+  provideRoute(room, routeOf(3, 40, -74));
+
+  const row = room.players.get(racer.id).player;
+  assert.equal(row.score, 0);
+  assert.equal(row.lap, 0);
+  assert.equal(row.health, 100);
+  assert.equal(row.speedMph, 0);
+  assert.equal(row.lat, 40);
+  assert.equal(row.lon, -74);
+});
+
+test('an empty room stops its clock and keeps its street for the next joiner', () => {
+  const room = createRoom();
+  const a = seat(room, 'A', 33.45, -112.07, 90);
+  assert.equal(room.match.state, 'live');
+  room.players.delete(a.id);
+  stepMatch(room);
+  assert.equal(room.match.state, 'idle');
+  assert.equal(room.route.length, 3, 'the street is not thrown away');
+
+  assert.ok(enter(room, { name: 'B' }, 2_000));
+  assert.equal(room.match.state, 'live');
+  assert.equal(room.match.round, 2);
+  assert.equal(room.match.endsAtTick, room.tick + MATCH_TICKS);
+});
+
+test('a round’s points reach a player’s record before the next round wipes them', () => {
+  const rows = [];
+  const stats = { record: (row) => rows.push(row), close: () => {} };
+  let clock = 1_000;
+  const hub = new RoomHub({ tickMs: 60_000, now: () => clock, stats });
+  const entered = hub.enter({ name: 'A', route: routeOf(3) });
+  hub.room.players.get(entered.id).player.score = 5;
+  // Walk the room's own clock to the end of the round without stepping 6 000 ticks.
+  hub.room.tick = MATCH_TICKS - 1;
+  clock += TICK_MS;
+  hub.tick();
+  assert.equal(hub.room.match.state, 'ended');
+  const paid = rows.reduce((sum, row) => sum + row.points, 0);
+  assert.equal(paid, 5, 'the round’s five points are written down once');
   hub.stop();
 });

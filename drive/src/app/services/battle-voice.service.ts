@@ -234,6 +234,25 @@ export class BattleVoiceService {
     });
   }
 
+  /**
+   * Fetch and load the speech model before anybody asks.
+   *
+   * The first question otherwise pays the whole download inside the press —
+   * 20.5 s cold in a browser, measured 2026-12-07 — so a page starts it when a
+   * player joins a room, while they are still reading the lobby. Nothing is
+   * heard and nothing is sent: this only fetches weights the browser caches and
+   * builds the pipeline, and `modelProgress` is what a page shows meanwhile.
+   */
+  warm(): void {
+    if (this.desktop || !this.micAvailable) {
+      return;
+    }
+    void this.ensureTranscriber().catch(() => {
+      // A press will try again and say what failed; a prefetch that fails while
+      // nobody is asking is not worth speaking.
+    });
+  }
+
   /** A press of the Voice button: listen once, answer once. */
   async ask(): Promise<void> {
     if (this.listening() || this.transcribing()) {

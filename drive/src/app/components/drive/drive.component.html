@@ -538,6 +538,25 @@
             <aside class="drive-scoreboard" aria-label="Free-for-all scoreboard">
               <strong>Free for all · {{ roomPlayers().length }}
                 {{ roomPlayers().length === 1 ? 'player' : 'players' }}</strong>
+              <!-- The round's own clock, from the room: a match is five minutes,
+                   and the room names the winner before the street changes. -->
+              @if (match(); as round) {
+                <p class="drive-scoreboard__clock" [attr.data-match-state]="round.state">
+                  @if (round.state === 'live') {
+                    ⏱ Round {{ round.round }} · {{ matchClock() }} left
+                  } @else if (round.winner) {
+                    🏁 {{ round.winner.name }} took round {{ round.round }} with
+                    {{ round.winner.score }} pts
+                  } @else {
+                    🏁 Round {{ round.round }} is over
+                  }
+                </p>
+                @if (round.state === 'awaiting-map') {
+                  <p class="drive-scoreboard__next">
+                    The street is changing — {{ nextMapLine() }}
+                  </p>
+                }
+              }
               @for (player of roomPlayers(); track player.id; let index = $index) {
                 <div
                   [class.drive-scoreboard__self]="player.id === multiplayer.playerId()"
@@ -1021,7 +1040,38 @@
             @if (battle.lastAnswer(); as answer) {
               <p class="drive-radio__answer" role="status">{{ answer }}</p>
             }
+            @if (battle.modelProgress(); as percent) {
+              <!-- The download that used to happen inside the first press:
+                   started at a join, so the model is warm by the time a
+                   question is asked. It only fetches weights. -->
+              <p class="drive-radio__model" role="status">
+                🎙 Voice model {{ percent }}% — spoken questions stay on this device
+              </p>
+            }
           </div>
+        }
+        @if (sequence().length > 1 && canRecord) {
+          <!-- A local take of the street: the canvas is captured and the file is
+               downloaded here, so a recording never leaves the machine. -->
+          <button
+            type="button"
+            class="drive-btn drive-record"
+            id="drive-record"
+            [class.drive-btn--go]="recording()"
+            [attr.aria-pressed]="recording()"
+            (click)="toggleRecording()"
+            [title]="
+              recording()
+                ? 'Stop recording and save the clip to this machine'
+                : 'Record this drive to a file on this machine — up to five minutes, MP4 where this browser can'
+            "
+          >
+            @if (recording()) {
+              ⏺ {{ recordClock() }} · Stop recording
+            } @else {
+              ⏺ Record
+            }
+          </button>
         }
         <button type="button" class="drive-btn" [disabled]="!running()" (click)="stopDrive()">
           ⏹ Stop

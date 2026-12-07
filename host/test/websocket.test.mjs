@@ -194,3 +194,65 @@ test('two browsers join one hosted room, drive, and resume', { timeout: 30_000 }
   assert.equal(helloAgain.playerId, helloA.playerId);
   assert.equal(helloAgain.world.players.length, 2, 'a resume is not a second car');
 });
+
+test('a street offered between matches becomes the next round’s map', { timeout: 20_000 }, async (t) => {
+  if (typeof WebSocket !== 'function') {
+    t.skip('this Node has no global WebSocket client');
+    return;
+  }
+  const hub = new RoomHub({ tickMs: 25 }).start();
+  const server = createServer((request, response) => response.writeHead(404).end());
+  attachRoom(server, hub);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const origin = `127.0.0.1:${server.address().port}`;
+  t.after(() => {
+    hub.stop();
+    server.close();
+  });
+
+  const first = [
+    { lat: 33.45, lon: -112.07 },
+    { lat: 33.451, lon: -112.07 },
+  ];
+  const next = [
+    { lat: 40.7, lon: -74.0 },
+    { lat: 40.7005, lon: -74.0 },
+    { lat: 40.701, lon: -74.0 },
+  ];
+  const street = await openSocket(`ws://${origin}/room`);
+  t.after(() => street.close());
+  const seen = collect(street);
+  street.send(JSON.stringify({ kind: 'join', name: 'Alice', route: first, mode: 'drive' }));
+  const hello = await seen.wait((message) => message.kind === 'hello');
+  assert.equal(hello.world.match.state, 'live');
+  assert.equal(hello.world.match.round, 1);
+  assert.ok(hello.world.match.remainingMs > 0);
+
+  // One map at a time: a street offered while one is live is not taken.
+  street.send(JSON.stringify({ kind: 'route', route: next }));
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(hub.room.route[0].lat, 33.45);
+  assert.equal(hub.room.match.round, 1);
+
+  // The state the clock reaches after the break: no street, waiting for one.
+  hub.room.match.state = 'awaiting-map';
+  hub.room.route = [];
+  await seen.wait(
+    (message) => message.kind === 'snapshot' && Array.isArray(message.route) && !message.route.length,
+  );
+  street.send(JSON.stringify({ kind: 'route', route: next }));
+  const rotated = await seen.wait(
+    (message) => message.kind === 'snapshot' && message.match?.round === 2,
+  );
+  assert.equal(rotated.match.state, 'live');
+  assert.equal(rotated.route.length, next.length, 'the new street travels with the new round');
+  // The snapshot lands on the tick after `startMatch`, so the clock has lost
+  // at most that one 50 ms step rather than being exactly five minutes.
+  assert.ok(rotated.match.remainingMs > 299_000, `clock ${rotated.match.remainingMs}`);
+  assert.equal(
+    hub.room.players.get(hello.playerId).player.lat,
+    next[0].lat,
+    'the cars are seated on the new grid',
+  );
+  street.close();
+});

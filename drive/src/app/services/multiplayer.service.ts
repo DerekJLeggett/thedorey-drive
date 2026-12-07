@@ -110,6 +110,34 @@ export interface RoomPreview {
   players: RoomPreviewPlayer[];
   /** How many points the room's shared route has, or 0 before anyone joined. */
   route: number;
+  /** The round in progress, the break after one, or the wait between maps. */
+  match: MultiplayerMatch | null;
+}
+
+/**
+ * Where a round is: running, holding its winner, or waiting for the next street.
+ *
+ * `awaiting-map` is the rotation: a host runs ONE street at a time, so the room
+ * clears its route and takes the first one a page offers. A page offers a street
+ * from its own shelf rather than the one it is driving (see `nextRoomStreet`),
+ * which is what rotates the map without waiting for a newcomer; the street on
+ * screen is the fallback when its shelf has nothing else.
+ */
+export type MultiplayerMatchState = 'live' | 'ended' | 'awaiting-map';
+
+/**
+ * A round of the room's five-minute match, in the room's own clock.
+ *
+ * `remainingMs` is the ROOM's number and not a countdown a tab keeps: two pages
+ * in one round read the same value, and a tab that slept through a minute comes
+ * back to the right clock rather than starting its own.
+ */
+export interface MultiplayerMatch {
+  round: number;
+  state: MultiplayerMatchState;
+  remainingMs: number;
+  /** The room's best score, or null when nobody scored before the bell. */
+  winner: { name: string; score: number } | null;
 }
 
 interface Snapshot {
@@ -125,6 +153,8 @@ interface Snapshot {
   players: MultiplayerPlayer[];
   shots?: MultiplayerShot[];
   splats?: MultiplayerSplat[];
+  /** Absent on a room built before matches existed; read as no round. */
+  match?: MultiplayerMatch | null;
 }
 
 interface Hello {
@@ -145,6 +175,8 @@ export class MultiplayerService {
   readonly route = signal<MultiplayerPoint[]>([]);
   readonly shots = signal<MultiplayerShot[]>([]);
   readonly splats = signal<MultiplayerSplat[]>([]);
+  /** The round this room is playing: its clock, its state and its last winner. */
+  readonly match = signal<MultiplayerMatch | null>(null);
   readonly snapshotTick = signal(0);
   readonly self = computed(
     () => this.players().find((player) => player.id === this.playerId()) ?? null,
@@ -244,8 +276,29 @@ export class MultiplayerService {
     this.route.set([]);
     this.shots.set([]);
     this.splats.set([]);
+    this.match.set(null);
     this.snapshotTick.set(0);
     this.sequence = 0;
+  }
+
+  /**
+   * Hand the room a street for the round after this one.
+   *
+   * The room refuses while a street is live (one map at a time), so this is
+   * cheap to call on a rotation and needs no answer: the snapshot that follows
+   * is the room saying whether the offer won. False only means nothing was sent
+   * — a closed socket or a road with fewer than two points.
+   */
+  offerRoute(route: MultiplayerPoint[]): boolean {
+    if (this.socket?.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    const street = validRoute(route);
+    if (street.length < 2) {
+      return false;
+    }
+    this.socket.send(JSON.stringify({ kind: 'route', route: street }));
+    return true;
   }
 
   /**
@@ -361,6 +414,7 @@ export class MultiplayerService {
     }
     this.shots.set(validShots(snapshot.shots));
     this.splats.set(validSplats(snapshot.splats));
+    this.match.set(parseMatch(snapshot.match));
     this.snapshotTick.set(snapshot.tick);
   }
 
@@ -465,6 +519,75 @@ export function validRoute(route: MultiplayerPoint[]): MultiplayerPoint[] {
     .slice(0, 400);
 }
 
+/**
+ * How a street is recognised across rounds: where it starts and how long it is.
+ *
+ * Four decimals is about eleven metres — the grid a car is seated on — so the
+ * same street read twice is the same street while a road a block away is not.
+ * The length is part of it because one corner can be driven as two different
+ * stretches of road, and re-offering one of those is still the same map. An
+ * empty signature is "no street", which matches nothing.
+ */
+export function routeSignature(route: readonly MultiplayerPoint[]): string {
+  const first = route?.[0];
+  if (!first || !Number.isFinite(first.lat) || !Number.isFinite(first.lon)) {
+    return '';
+  }
+  return `${first.lat.toFixed(4)},${first.lon.toFixed(4)}:${route.length}`;
+}
+
+/**
+ * The next map this page can bring: a street from its own shelf, not the one it
+ * is driving.
+ *
+ * A public host keeps no catalogue of maps, so the rotation is whatever street a
+ * player hands over. But every page IN the room was handed the room's street by
+ * `hello` — so a page offering "its" street is offering the same map again, and
+ * a room of regulars would play one street all evening.
+ *
+ * What a page has that the room does not is the streets it read on other corners
+ * (the saved-street list). Those are the variety: the first one that is not the
+ * street on screen becomes the next round's map. The street on screen is the
+ * fallback and never the first answer, so a page with one saved street still
+ * rotates rather than stalling on an empty map. `null` is nothing to offer at
+ * all — the page says so instead of sending a road the room will refuse.
+ */
+export function nextRoomStreet(
+  played: readonly MultiplayerPoint[],
+  shelf: readonly (readonly MultiplayerPoint[])[],
+): MultiplayerPoint[] | null {
+  return nextRoomStreetChoice(played, shelf)?.route ?? null;
+}
+
+/**
+ * The next street AND which saved row it came from.
+ *
+ * `shelfIndex` is what lets the scoreboard NAME the map that is coming without
+ * walking the shelf a second time and risking a different answer: -1 means the
+ * street on screen (the fallback), and any other number indexes the shelf it
+ * was chosen from.
+ */
+export interface RoomStreetChoice {
+  route: MultiplayerPoint[];
+  shelfIndex: number;
+}
+
+/** `nextRoomStreet`, with the shelf row it picked. Null is nothing to offer. */
+export function nextRoomStreetChoice(
+  played: readonly MultiplayerPoint[],
+  shelf: readonly (readonly MultiplayerPoint[])[],
+): RoomStreetChoice | null {
+  const current = validRoute([...played]);
+  const currentKey = routeSignature(current);
+  for (let index = 0; index < shelf.length; index += 1) {
+    const clean = validRoute([...shelf[index]]);
+    if (clean.length >= 2 && routeSignature(clean) !== currentKey) {
+      return { route: clean, shelfIndex: index };
+    }
+  }
+  return current.length >= 2 ? { route: current, shelfIndex: -1 } : null;
+}
+
 export function validShots(shots: MultiplayerShot[] | undefined): MultiplayerShot[] {
   return (shots ?? [])
     .filter(
@@ -545,7 +668,76 @@ export function parseRoomPreview(raw: unknown): RoomPreview | null {
   return {
     players,
     route: typeof row.route === 'number' && Number.isFinite(row.route) ? row.route : 0,
+    match: parseMatch((row as { match?: unknown }).match),
   };
+}
+
+/**
+ * A round read defensively: a room from before matches, a proxy error page or a
+ * half-written row is `null` rather than a clock nobody can trust.
+ */
+export function parseMatch(raw: unknown): MultiplayerMatch | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const row = raw as { round?: unknown; state?: unknown; remainingMs?: unknown; winner?: unknown };
+  const round = Number(row.round);
+  if (!Number.isFinite(round) || round < 1) {
+    return null;
+  }
+  // `idle` is a room that emptied: its round number is history, not a clock a
+  // lobby should quote as if people were racing.
+  if (row.state === 'idle') {
+    return null;
+  }
+  const winnerRow = row.winner as { name?: unknown; score?: unknown } | null;
+  const winner =
+    winnerRow && typeof winnerRow.name === 'string' && winnerRow.name.trim()
+      ? {
+          name: cleanDisplayName(winnerRow.name),
+          score: Number.isFinite(Number(winnerRow.score))
+            ? Math.max(0, Math.round(Number(winnerRow.score)))
+            : 0,
+        }
+      : null;
+  return {
+    round: Math.round(round),
+    state: row.state === 'ended' || row.state === 'awaiting-map' ? row.state : 'live',
+    remainingMs: Number.isFinite(Number(row.remainingMs))
+      ? Math.max(0, Math.round(Number(row.remainingMs)))
+      : 0,
+    winner,
+  };
+}
+
+/** A clock a person reads: 4:59, 0:07, 0:00. */
+export function matchClockText(ms: number): string {
+  const total = Number.isFinite(ms) ? Math.max(0, Math.ceil(ms / 1000)) : 0;
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
+}
+
+/**
+ * The round, in one sentence, for the lobby's line.
+ *
+ * An empty string is "nothing to say" — a room with no round, or one built
+ * before matches existed — which is deliberately not the same as a round that
+ * ended without a score.
+ */
+export function matchPreviewLine(match: MultiplayerMatch | null): string {
+  if (!match) {
+    return '';
+  }
+  if (match.state === 'live') {
+    return `Round ${match.round} · ${matchClockText(match.remainingMs)} left.`;
+  }
+  if (match.state === 'awaiting-map') {
+    return match.winner
+      ? `Round ${match.round} went to ${match.winner.name} (${match.winner.score} pts); the street is changing.`
+      : `Round ${match.round} is over; the street is changing.`;
+  }
+  return match.winner
+    ? `Round ${match.round} went to ${match.winner.name} (${match.winner.score} pts).`
+    : `Round ${match.round} ended with no score.`;
 }
 
 /**
@@ -561,13 +753,17 @@ export function roomPreviewLine(preview: RoomPreview | null): string {
   if (!preview) {
     return '';
   }
+  const match = matchPreviewLine(preview.match);
+  const withMatch = (line: string) => (match ? `${line} ${match}` : line);
   if (!preview.players.length) {
     // A room keeps its street after the last player leaves; that room is still
     // joinable, and saying "you would be the first in" over a working Join
     // button would be a lie about the street.
-    return preview.route >= 2
-      ? 'The room is empty, but its street is already built — joining drives it.'
-      : 'The room is empty — you would be the first in.';
+    return withMatch(
+      preview.route >= 2
+        ? 'The room is empty, but its street is already built — joining drives it.'
+        : 'The room is empty — you would be the first in.',
+    );
   }
   const drivers = preview.players
     .filter((player) => player.mode === 'drive')
@@ -582,7 +778,7 @@ export function roomPreviewLine(preview: RoomPreview | null): string {
   if (fliers.length) {
     parts.push(`✈ ${fliers.join(', ')}`);
   }
-  return `In the room now: ${parts.join(' · ')}`;
+  return withMatch(`In the room now: ${parts.join(' · ')}`);
 }
 
 function validPlayer(player: MultiplayerPlayer): boolean {

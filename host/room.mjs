@@ -7,9 +7,10 @@
  *
  *   client → {kind:'join', name, resumeToken, route, mode}
  *            {kind:'input', throttle, brake, steering, fire, rise, lower, seq}
+ *            {kind:'route', route}          (a street for a room between maps)
  *            {kind:'leave'}
  *   server → {kind:'hello', playerId, resumeToken, world:<snapshot + route>}
- *            {kind:'snapshot', tick, players, shots, splats}
+ *            {kind:'snapshot', tick, players, shots, splats, match}
  *   lobby  → GET /room/status → {room, players:[{name, mode, altitude}], route, tick}
  *
  * A room sometimes has a foe. The PHOENIX is its own thing (see `stepPhoenix`),
@@ -47,6 +48,17 @@
  *   time in the room, points, laps, hits — reported as deltas, so a leave that
  *   arrives twice, a resume after a reload and an eviction long after a
  *   disconnect all add up instead of double-counting.
+ * - A match is FIVE MINUTES, and the room is ONE STREET at a time. The clock
+ *   starts with the street, stops on a tick, names the room's best score and
+ *   holds it on the board for `MATCH_BREAK_MS`; then the street is cleared and
+ *   the next route offered starts the next round. This is the whole of the
+ *   "map rotation": a public host has no street catalogue, so the map is
+ *   whatever STREET SOMEONE BRINGS — the first route handed to a room with no
+ *   route wins, which is a newcomer's corner if they arrive first and a street
+ *   from a sitting player's own saved list (a page offers a street it has read
+ *   elsewhere, never the one on screen) if they do not. A cleared room is still
+ *   joinable, and `match` in the snapshot is how a page knows the round it is
+ *   in, how long is left and who won the last one.
  * - The room is the only authority, and that is the anti-cheat story. A page
  *   sends five booleans and a sequence number; it sends no position, no speed
  *   and no score, and `applyInput` reads exactly those six fields and drops
@@ -61,6 +73,18 @@ import { acceptWebSocket } from './websocket.mjs';
 
 export const TICK_MS = 50;
 export const GRACE_MS = 15_000;
+/**
+ * A match is five minutes: long enough for a lap or two and a couple of wrecks,
+ * short enough that a room's street changes hands while people are watching.
+ *
+ * Counted in TICKS, not milliseconds, so the room, a page and a test all read
+ * the same clock and none of them has to own a wall clock to agree.
+ */
+export const MATCH_MS = 300_000;
+export const MATCH_TICKS = MATCH_MS / TICK_MS;
+/** How long the winner stands on the board before the street is cleared. */
+export const MATCH_BREAK_MS = 20_000;
+export const MATCH_BREAK_TICKS = MATCH_BREAK_MS / TICK_MS;
 export const MAX_PLAYERS = 24;
 export const MAX_SPEED_MPH = 120;
 export const FLY_MAX_SPEED_MPH = 180;
@@ -348,6 +372,19 @@ export function createRoom() {
     players: new Map(),
     shots: [],
     splats: [],
+    /**
+     * The match clock. `idle` is a room with no street, `ended` is the break
+     * where the winner is on the board, and `awaiting-map` is a room whose
+     * street has been cleared and is waiting for the next one.
+     */
+    match: {
+      round: 0,
+      state: 'idle',
+      startedAtTick: 0,
+      endsAtTick: 0,
+      endedAtTick: 0,
+      winner: null,
+    },
     /** The foe's own state. `ashes` is the resting state, not a death. */
     phoenix: {
       state: 'ashes',
@@ -394,6 +431,162 @@ function defaultInput() {
     lower: false,
     seq: 0,
   };
+}
+
+/**
+ * The room's best score, or null when nobody put a point on the board.
+ *
+ * Ties go to the most laps and then to whoever the room seated first: a winner
+ * that changed between two reads of the same tick would be a winner nobody can
+ * quote. A disconnected car in its grace window still holds its score — it
+ * earned it before the socket dropped.
+ */
+export function winnerOf(room) {
+  let best = null;
+  for (const live of room.players.values()) {
+    if (
+      !best ||
+      live.player.score > best.score ||
+      (live.player.score === best.score && live.player.lap > best.lap)
+    ) {
+      best = { name: live.player.name, score: live.player.score, lap: live.player.lap };
+    }
+  }
+  return best && best.score > 0 ? best : null;
+}
+
+/** The bird goes back to the ashes, whether or not it was aloft. */
+function restPhoenix(room) {
+  const phoenix = room.phoenix;
+  if (!phoenix) {
+    return;
+  }
+  phoenix.state = 'ashes';
+  phoenix.atTick = room.tick;
+  phoenix.health = PHOENIX_MAX_HEALTH;
+  phoenix.lastVolleyTick = room.tick;
+  phoenix.waypoint = 0;
+}
+
+/**
+ * A new round on the room's street: scores back to zero, every car on the grid.
+ *
+ * The route has to exist already — `provideRoute` and `enter` are what hand one
+ * over — and the score reset is why the HUB writes a session report when a
+ * round ends (see `RoomHub.tick`): points earned in a round are not allowed to
+ * vanish from the leaderboard just because the board cleared for the next one.
+ */
+export function startMatch(room) {
+  const match = room.match;
+  const [start, next] = room.route;
+  if (!match || !start || !next) {
+    return null;
+  }
+  match.round += 1;
+  match.state = 'live';
+  match.startedAtTick = room.tick;
+  match.endsAtTick = room.tick + MATCH_TICKS;
+  match.endedAtTick = 0;
+  match.winner = null;
+  room.shots = [];
+  room.splats = [];
+  restPhoenix(room);
+  for (const live of room.players.values()) {
+    live.player.score = 0;
+    live.player.lap = 0;
+    live.player.checkpoint = 0;
+    live.player.health = 100;
+    live.player.speedMph = 0;
+    live.player.pitch = 0;
+    live.player.roll = 0;
+    live.player.altitude = modeOf(live.player.mode) === 'fly' ? FLY_START_ALT_M : 0;
+    live.player.lat = start.lat;
+    live.player.lon = start.lon;
+    live.player.bearing = routeBearing(start, next);
+    live.steer = 0;
+    live.deadAtMs = null;
+  }
+  return match;
+}
+
+/**
+ * Hand the room a street, when it has none: this is the map rotation.
+ *
+ * A room with a street refuses (the room already played that round), so the
+ * first route offered after a rotation is the map. A page offers a street from
+ * its own saved list (`nextRoomStreet` in the page's multiplayer service), so
+ * consecutive rounds are not the same road; a page with nothing else offers the
+ * street on screen, which keeps a room playing when nobody new arrives. A
+ * newcomer's corner wins only if they get there first.
+ */
+export function provideRoute(room, route) {
+  if (room.route.length >= 2) {
+    return false;
+  }
+  const clean = validRoute(route);
+  if (clean.length < 2) {
+    return false;
+  }
+  room.route = clean;
+  startMatch(room);
+  return true;
+}
+
+/**
+ * The round as the page reads it: which round, how long is left, who won.
+ *
+ * `remainingMs` is derived from the tick, so it is the room's answer and not a
+ * page's countdown: two tabs in the same round read the same number, and a tab
+ * that was asleep for a minute comes back to the right clock.
+ */
+export function matchRow(room) {
+  const match = room.match;
+  if (!match || !match.round) {
+    return null;
+  }
+  return {
+    round: match.round,
+    state: match.state,
+    remainingMs:
+      match.state === 'live' ? Math.max(0, (match.endsAtTick - room.tick) * TICK_MS) : 0,
+    winner: match.winner ? { ...match.winner } : null,
+  };
+}
+
+/**
+ * The round's own clock: end it, name the winner, then clear the street.
+ *
+ * One street at a time is the host's rule, and this is where it is enforced: a
+ * round's map is dropped once the winner has been on the board for the break,
+ * and the room then waits for a route (`provideRoute`). Cars are left where they
+ * stand during the wait — a page still draws the street it has, and yanking
+ * every car to 0,0 to make a point would fly the whole room to the Gulf of
+ * Guinea for a few seconds.
+ */
+export function stepMatch(room) {
+  const match = room.match;
+  if (!match) {
+    return;
+  }
+  if (match.state === 'live' && room.players.size === 0) {
+    // An empty room's clock is not a match: no one is being timed, and the
+    // street it keeps is handed to the next joiner.
+    match.state = 'idle';
+    return;
+  }
+  if (match.state === 'live' && room.tick >= match.endsAtTick) {
+    match.state = 'ended';
+    match.endedAtTick = room.tick;
+    match.winner = winnerOf(room);
+    return;
+  }
+  if (match.state === 'ended' && room.tick - match.endedAtTick >= MATCH_BREAK_TICKS) {
+    match.state = 'awaiting-map';
+    room.route = [];
+    room.shots = [];
+    room.splats = [];
+    restPhoenix(room);
+  }
 }
 
 /**
@@ -466,6 +659,12 @@ export function enter(room, join, nowMs, key = null) {
     shots: 0,
     reported: null,
   });
+  // A car on a street with no round running starts one. The clock belongs to
+  // the ROOM, not to whoever arrived: the second player of an evening lands in
+  // a round already under way and its remaining minutes.
+  if (room.match?.state !== 'live' && room.match?.state !== 'ended') {
+    startMatch(room);
+  }
   return { id, resumeToken };
 }
 
@@ -1116,6 +1315,7 @@ export function stepRoom(room, nowMs, onRemoved = null) {
   stepPhoenix(room, dt);
   fireShots(room);
   stepShots(room, dt, nowMs);
+  stepMatch(room);
 }
 
 /**
@@ -1141,6 +1341,7 @@ export function snapshot(room) {
     kind: 'snapshot',
     tick: room.tick,
     players,
+    match: matchRow(room),
     shots: room.shots.map((ball) => ({
       id: ball.id,
       shooter: ball.shooter,
@@ -1186,6 +1387,7 @@ export function statusBody(room) {
     players,
     route: room.route.length,
     tick: room.tick,
+    match: matchRow(room),
   };
 }
 
@@ -1235,7 +1437,18 @@ export class RoomHub {
   }
 
   tick() {
+    const was = this.room.match?.state;
     stepRoom(this.room, this.now(), (_id, live) => this.flushPlayer(live));
+    if (was === 'live' && this.room.match?.state === 'ended') {
+      // The round's points are about to be wiped for the next one, so this is
+      // the last moment they can reach a player's record. A match is five
+      // minutes of somebody's evening; the leaderboard has to see it.
+      const nowMs = this.now();
+      for (const live of this.room.players.values()) {
+        accruePlay(live, nowMs);
+        this.flushPlayer(live);
+      }
+    }
     const body = this.snapshotJson();
     for (const listener of this.listeners) {
       try {
@@ -1253,6 +1466,11 @@ export class RoomHub {
 
   enter(join, key = null) {
     return enter(this.room, join, this.now(), key);
+  }
+
+  /** A route offered for the round after this one; false while one is live. */
+  offerRoute(route) {
+    return provideRoute(this.room, route);
   }
 
   input(id, message) {
@@ -1384,6 +1602,11 @@ export function attachRoom(server, hub, { path = '/room', keyOf = null } = {}) {
             return;
           }
           hub.input(state.id, message);
+        } else if (message?.kind === 'route') {
+          // The rotation's other half: a room between maps takes the first
+          // street offered. While a street is live this is a no-op, so a page
+          // that re-sends its own route every tick costs a comparison.
+          hub.offerRoute(message.route);
         } else if (message?.kind === 'leave') {
           hub.leave(state.id);
         }

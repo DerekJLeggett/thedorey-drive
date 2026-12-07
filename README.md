@@ -108,6 +108,35 @@ once the room has one, so repeating it in every snapshot made it 75% of a
 carries `route` only on the tick where the room adopts a street, and a page reads
 an absent `route` as unchanged.
 
+### One street at a time: five minutes, then a winner
+
+A host runs ONE map at a time, so the match is the unit of play. A round is
+**five minutes of room ticks** (`MATCH_MS`), started by the first car on a
+street: whoever is seated second lands in the round already under way and its
+remaining minutes. The clock belongs to the room, not to a tab — every snapshot
+carries `match: {round, state, remainingMs, winner}` — so two pages read the same
+second, and a page that slept through a minute comes back to the right clock.
+
+At the bell the room names its best score and holds it on the board for a 20 s
+break, then **clears the street** and waits. The next route offered is the next
+map. Every page in the room was handed the same street by `hello`, so a page
+offers a street from its **saved list** instead — the first one that is not the
+street on screen (`nextRoomStreet`) — and only falls back to the street it is
+driving when it has nothing else. That is what makes the rotation rotate: a room
+of regulars plays a different street each round instead of re-offering the one
+it just finished, and a newcomer's corner still wins if they get there first,
+because the room takes the first route it is handed. One offer per round, and
+only while the room says `awaiting-map`. Every car is seated on the new grid and
+the scores start again at zero. `/room/status` carries the same `match` row, so
+the lobby can say "Round 3 · 2:14 left" before anyone joins.
+
+Points earned in a round reach a player's record **before** the board is cleared
+(`RoomHub.tick` flushes on the live → ended edge): five minutes is five minutes
+of somebody's evening, and a leaderboard that only counted the last round would
+be a lie. Nothing chooses the next street but a player — a public host has no
+catalogue of maps — so the rotation is "whatever street someone brings", and the
+variety comes from the streets each page already read on other corners.
+
 ### What a room costs
 
 Measured 2026-12-06 with a full 24-car room on a 400-point route, everyone on the
@@ -177,6 +206,10 @@ Whisper hears them, but nothing is answered unless "Hey Dorey" was said (or a
 follow-up came within twenty seconds). It is off by default and stops when the
 tab is hidden.
 
+Joining a room starts that download in the background
+(`BattleVoiceService.warm()`), with the percentage on the radio panel, so the
+first press is not the one paying for it.
+
 Measured 2026-12-07 in Chromium on one machine, with a synthetic microphone and
 a seeded room: the first spoken question took **20.5 s** end to end, including
 the model download; once cached it took **9.4 s**, of which **6 s** is the fixed
@@ -184,6 +217,40 @@ recording, so the model itself accounts for about 3.4 s. The model export is
 `Xenova/whisper-tiny.en`, not the `onnx-community` one: ORT-web rejects that
 export's decoder graph ("Subgraph output (logits) is an outer scope value being
 returned directly"), and its q8 weights trip a separate Transformers.js v4 bug.
+
+### Recording a drive, on the user's machine
+
+**⏺ Record** beside Stop captures the map's own canvas
+(`canvas.captureStream(30)` → `MediaRecorder`) and saves the take as a file the
+browser downloads. Nothing is uploaded and there is no second renderer: it is the
+picture on screen, taken by the page's own encoder. The cap is one match — five
+minutes — because a longer clip is more blob than a tab should hold, and the take
+stops itself at the cap. The saved name follows the container the recorder
+actually chose, so an `.mp4` is never announced as a `.webm`.
+
+**MP4 first, and H.264 in it.** The recorder asks for `video/mp4;codecs=avc1`
+before any WebM type, because H.264 in an MP4 is the file that opens in
+QuickTime, an editor and a phone's gallery. Measured 2026-12-07 in Chromium 153,
+three 2.2 s 640×360 takes of the same canvas, read back with `ffprobe`:
+
+| asked for | got | size | duration |
+| --- | --- | --- | --- |
+| `video/mp4;codecs=avc1.42E01E` | h264 in mp4 | 83 KB | 2.209 s |
+| `video/webm;codecs=vp9` | vp9 in webm | 206 KB | none reported |
+| `video/mp4` | **vp9 in mp4** | 217 KB | 2.215 s |
+
+That last row is the trap: Chrome reads a bare `video/mp4` as "an MP4, any codec
+you like" and writes VP9 into one — the `.mp4` an editor refuses, which is the
+exact problem MP4 was chosen to avoid. So bare `video/mp4` is the **last** entry,
+where only the browser that records no WebM at all (Safari, which answers it with
+H.264) can land on it.
+
+**Not ffmpeg.wasm, on purpose.** ffmpeg cannot capture; it encodes a file it is
+handed, so a recording built on it would still need `captureStream` and then a
+wasm transcode of a five-minute 1080p clip. Its WebAssembly build also ships no
+H.264 encoder, so "remux the WebM to MP4" with it is a full re-encode of the
+whole clip in a worker, for a format the browser will hand over directly — as
+measured above, and smaller. There is no converter left to want here.
 
 ### Who played, and for how long
 

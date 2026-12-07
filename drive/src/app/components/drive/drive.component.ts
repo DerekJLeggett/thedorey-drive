@@ -18,8 +18,14 @@ import type { StreetImage } from '../../models/mapillary.model';
 import { BattleVoiceService } from '../../services/battle-voice.service';
 import { DRIVE_BACKEND, provideDriveBackend } from '../../services/drive-backend';
 import type { DriveBackend } from '../../services/drive-backend';
+import { DriveRecorder, MAX_RECORDING_MS, recordingClock } from '../../services/drive-recording';
 import { GamepadService } from '../../services/gamepad.service';
-import { MultiplayerService, roomPreviewLine } from '../../services/multiplayer.service';
+import {
+  MultiplayerService,
+  matchClockText,
+  nextRoomStreetChoice,
+  roomPreviewLine,
+} from '../../services/multiplayer.service';
 import type { RoomPreview } from '../../services/multiplayer.service';
 import { PoseTrack } from '../../services/multiplayer-motion.util';
 import {
@@ -881,6 +887,20 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   readonly multiplayer = inject(MultiplayerService);
   /** The spoken battle assistant: questions, answers and hit callouts. */
   readonly battle = inject(BattleVoiceService);
+  /** The local street recorder: a canvas capture saved to this machine. */
+  private readonly recorder = new DriveRecorder();
+  readonly recording = signal(false);
+  readonly recordClock = signal('0:00');
+  /** Whether this browser can record the canvas at all. */
+  readonly canRecord = typeof MediaRecorder !== 'undefined';
+  private recordTimer: ReturnType<typeof setInterval> | null = null;
+  /**
+   * The round whose map this page has already offered the room.
+   *
+   * One offer per round: the room takes the FIRST street it is handed, so
+   * re-sending only adds traffic to a race that is already decided.
+   */
+  private routeOfferedForRound = 0;
 
   @ViewChild('stage') private stage?: ElementRef<HTMLElement>;
   @ViewChild('cityMap') private cityMapHost?: ElementRef<HTMLElement>;
@@ -1290,6 +1310,27 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
    */
   readonly roomPreview = signal<RoomPreview | null>(null);
   readonly roomPreviewText = computed(() => roomPreviewLine(this.roomPreview()));
+  /**
+   * The round the room is playing, and its clock.
+   *
+   * The clock is the ROOM's (`remainingMs`, re-sent every tick), never a timer
+   * kept here: two pages in one round must read the same second, and a tab that
+   * slept through a minute comes back to the right one.
+   */
+  readonly match = computed(() => this.multiplayer.match());
+  readonly matchClock = computed(() => matchClockText(this.match()?.remainingMs ?? 0));
+  /**
+   * The street this page offered for the round after this one.
+   *
+   * A saved row can name itself, so the board can say WHAT is coming instead of
+   * "the next one in". Cleared the moment a round is live: "next up" is a
+   * promise about a street nobody is driving yet.
+   */
+  private readonly nextMapName = signal('');
+  readonly nextMapLine = computed(() => {
+    const name = this.nextMapName();
+    return name ? `next up: ${name}.` : 'the next map is the next one in.';
+  });
   /**
    * Whether the room already has a street to hand a joiner.
    *
@@ -1738,6 +1779,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       if (!this.multiplayer.online()) {
         this.paintCity(true);
       }
+      this.offerRoomMap();
     });
     // A hit is announced on the screen, and it is driven by the ROOM's splats
     // rather than by the fire press: the room decides whether a ball landed, so
@@ -1908,6 +1950,12 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     this.disposeCity();
     this.engineSound.dispose();
     this.lastFire = false;
+    if (this.recorder.recording) {
+      // Leaving the page mid-take still saves what was taken: the alternative is
+      // throwing away a drive somebody was recording.
+      this.recorder.stop();
+      this.stopRecordClock();
+    }
     this.multiplayer.leave();
   }
 
@@ -1956,6 +2004,89 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     this.roomPreview.set(null);
     await this.multiplayer.join(name, route, mode);
     this.kick();
+    // The first spoken question pays a model download; a person in a battle is
+    // about to ask one, so fetch it now instead of inside the press.
+    this.battle.warm();
+  }
+
+  /**
+   * Record the street to a file on this machine.
+   *
+   * The capture is the map's own canvas, so it is exactly the picture on screen
+   * — no second renderer, no permission prompt and nothing uploaded. The cap is
+   * one match: a longer take is a bigger blob than a tab should hold.
+   */
+  toggleRecording(): void {
+    if (this.recording()) {
+      const name = this.recorder.stop();
+      this.stopRecordClock();
+      this.message.set(name ? `Recording saved as ${name}.` : 'Recording stopped.');
+      return;
+    }
+    const canvas = this.cityMap?.getCanvas();
+    if (!canvas) {
+      this.message.set('Start the street before recording it.');
+      return;
+    }
+    if (!this.recorder.start(canvas)) {
+      this.message.set('This browser cannot record the street.');
+      return;
+    }
+    this.recording.set(true);
+    this.recordClock.set('0:00');
+    this.recordTimer = setInterval(() => {
+      const elapsed = this.recorder.elapsedMs();
+      this.recordClock.set(recordingClock(elapsed));
+      if (elapsed >= MAX_RECORDING_MS) {
+        this.toggleRecording();
+      }
+    }, 500);
+  }
+
+  private stopRecordClock(): void {
+    if (this.recordTimer) {
+      clearInterval(this.recordTimer);
+      this.recordTimer = null;
+    }
+    this.recording.set(false);
+    this.recordClock.set('0:00');
+  }
+
+  /**
+   * Hand the room a street when it is between maps.
+   *
+   * One map at a time is the host's rule, so rotation is the room clearing its
+   * route and the first street offered becoming the next map. The street this
+   * page offers is NOT the one on screen: `hello` handed every page in the room
+   * the same street, so re-offering it would play that one road all evening.
+   * A street from the saved shelf rotates the map, and the street on screen is
+   * the fallback for a page that has nothing else.
+   */
+  private offerRoomMap(): void {
+    const match = this.multiplayer.match();
+    if (!match || match.state !== 'awaiting-map') {
+      // A round is running, or there is no room: nothing is "next up".
+      this.nextMapName.set('');
+      return;
+    }
+    if (this.routeOfferedForRound === match.round) {
+      return;
+    }
+    const shelf = this.savedRoadList();
+    const choice = nextRoomStreetChoice(
+      this.sequence(),
+      shelf.map((row) => row.road.points),
+    );
+    if (!choice) {
+      this.nextMapName.set('');
+      return;
+    }
+    this.routeOfferedForRound = match.round;
+    // A saved row names itself; the street on screen is named by the HUD, and a
+    // page that knows neither leaves the generic sentence standing.
+    const row = choice.shelfIndex >= 0 ? shelf[choice.shelfIndex] : null;
+    this.nextMapName.set(row ? this.savedName(row) : (this.cityHud()?.street ?? ''));
+    this.multiplayer.offerRoute(choice.route);
   }
 
   /** Read the room's public status for the lobby, if it is still a lobby. */
