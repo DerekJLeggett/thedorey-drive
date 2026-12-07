@@ -3509,7 +3509,14 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       },
       nowMs,
     );
-    this.roamWhy.set(roamPlanNote(plan, saved?.atMs ?? null));
+    const why = roamPlanNote(plan, saved?.atMs ?? null);
+    // An automatic retry is not a press: say which attempt this is, or the
+    // same sentence over the stage reads like the press that just failed.
+    this.roamWhy.set(
+      retry
+        ? `${why} Retrying on its own — retry ${this.roamRetries} of ${FREE_ROAM.autoRetryAttempts}.`
+        : why,
+    );
     this.roamBusy.set(true);
     this.message.set(null);
     try {
