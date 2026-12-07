@@ -243,3 +243,34 @@ test('the boss is in the room, not in the lobby’s list of people', () => {
   assert.equal(hub.statusJson().includes('Phoenix'), false);
   assert.equal(hub.worldJson().includes('Phoenix'), true);
 });
+
+test('the street raises its own city’s monster', () => {
+  const streets = [
+    { lat: 33.4484, lon: -112.074, id: 'phoenix', name: 'Phoenix', altitude: 7 },
+    { lat: 35.6595, lon: 139.7005, id: 'godzilla', name: 'Godzilla', altitude: 0 },
+    { lat: 40.7128, lon: -74.006, id: 'kong', name: 'King Kong', altitude: 0 },
+    // Anywhere else keeps the fire bird rather than going without a foe.
+    { lat: 51.5074, lon: -0.1278, id: 'phoenix', name: 'Phoenix', altitude: 7 },
+  ];
+  for (const street of streets) {
+    const room = createRoom();
+    enter(room, { name: 'A', route: routeOf(4, street.lat, street.lon) }, 1_000);
+    room.phoenix.atTick = room.tick - PHOENIX_ASHES_TICKS;
+    stepRoom(room, 1_000);
+    const row = phoenixRow(room);
+    assert.equal(row?.id, street.id, `${street.name} street`);
+    assert.equal(row?.name, street.name);
+    assert.equal(row?.altitude, street.altitude, `${street.name} walks or flies`);
+  }
+});
+
+test('a Tokyo street spits Godzilla’s balls, not the bird’s', () => {
+  const room = createRoom();
+  enter(room, { name: 'A', route: routeOf(30, 35.6595, 139.7005) }, 1_000);
+  risen(room);
+  room.phoenix.lastVolleyTick = room.tick - PHOENIX_VOLLEY_TICKS;
+  stepRoom(room, 2_000);
+  assert.equal(room.boss, 'godzilla');
+  const balls = room.shots.filter((ball) => ball.shooter === 'godzilla');
+  assert.equal(balls.length, PHOENIX_BALLS_PER_VOLLEY);
+});

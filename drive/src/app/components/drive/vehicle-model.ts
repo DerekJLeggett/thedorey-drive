@@ -18,8 +18,9 @@
 import type { TrafficTone } from '../../services/city-drive.util';
 import type { AircraftMesh, Mat4 } from '../world-view/aircraft-model';
 import {
-  aircraftMesh,
+  AIRPLANE_PARTS,
   aircraftModelMatrix,
+  beveledAircraftMesh,
   mat4Multiply,
   mat4RotationY,
   mat4RotationZ,
@@ -66,6 +67,8 @@ export interface VehicleMesh {
   /** 0…255 per channel, drawn with `gl.UNSIGNED_BYTE` and normalised. */
   colours: Uint8Array;
   indices: Uint16Array;
+  /** Baked ambient occlusion, when the mesh has it (the baked saloon does not). */
+  shade?: Float32Array;
 }
 
 /**
@@ -114,17 +117,20 @@ export function vehicleMesh(): VehicleMesh {
   const baked = kenneySedan();
   return withBlobShadow({
     positions: baked.positions,
-    // The bake packs normals as signed bytes, which is more precision than a
-    // Lambert term at this size can show. They are widened once here so every
-    // mesh on this layer feeds `aNormal` as FLOAT and the component has one
-    // binding path instead of two.
-    normals: Float32Array.from(baked.normals, (value) => value / 127),
-    // The palette arrives as 0…255 floats (the bake writes float arrays), and
-    // the attribute is drawn as NORMALISED UNSIGNED_BYTE: one byte a channel is
-    // all a Lambert shade at fourteen pixels can show, and it is a quarter of
-    // the buffer.
+    // The bake stores UNIT normals as floats in −1…1, so they are already in
+    // the form `aNormal` takes. They used to be divided by 127 (a leftover from
+    // a signed-byte packing the bake no longer does), which left every normal
+    // near zero: `normalize` then amplified noise and the car shaded like a
+    // crumpled crystal — invisible while the palette was also broken black
+    // (measured in a full-size inspection frame, 2026-12-07).
+    normals: baked.normals,
+    // The bake stores the palette as 0…1 floats (`scripts/bake-kenney-
+    // vehicle.mjs`), and the attribute is drawn as NORMALISED UNSIGNED_BYTE, so
+    // the conversion is a SCALE, not a clamp: rounding 0…1 to an integer byte
+    // made every car's white body 0 and every car black, which is what a
+    // full-size inspection frame showed (2026-12-07).
     colours: Uint8Array.from(baked.colours, (value) =>
-      Math.max(0, Math.min(255, Math.round(value))),
+      Math.max(0, Math.min(255, Math.round(value * 255))),
     ),
     indices: baked.indices,
   });
@@ -154,12 +160,17 @@ const SIMPLE_PARTS: readonly (BoxPart & { rgb: readonly [number, number, number]
 
 export function simpleVehicleMesh(): VehicleMesh {
   const parts = SIMPLE_PARTS.map(({ center, size }) => ({ center, size }));
-  const mesh = aircraftMesh(parts);
-  // `aircraftMesh` emits six faces of four vertices per box, in part order.
-  const colours = new Uint8Array(SIMPLE_PARTS.length * 24 * 3);
-  SIMPLE_PARTS.forEach((part, index) => {
-    for (let vertex = 0; vertex < 24; vertex += 1) {
-      colours.set(part.rgb, (index * 24 + vertex) * 3);
+  // Beveled: the far car is small on screen, and the one thing that still reads
+  // at nine pixels is its silhouette — a chamfered body keeps an edge to catch
+  // the light where a hard box turns into a flat cut-out.
+  const mesh = beveledAircraftMesh(parts, 0.03);
+  const colours = new Uint8Array(mesh.positions.length);
+  // A beveled part is not 24 vertices, so the palette follows the mesh's own
+  // per-part ranges rather than an assumed count.
+  (mesh.ranges ?? []).forEach((range, index) => {
+    const rgb = SIMPLE_PARTS[index]?.rgb ?? [255, 255, 255];
+    for (let vertex = range.start; vertex < range.start + range.count; vertex += 1) {
+      colours.set(rgb, vertex * 3);
     }
   });
   return {
@@ -167,6 +178,7 @@ export function simpleVehicleMesh(): VehicleMesh {
     normals: mesh.normals,
     colours,
     indices: mesh.indices,
+    shade: mesh.shade,
   };
 }
 
@@ -231,7 +243,7 @@ export const PLANE_SPAN_M = 11;
 
 /** The flier's mesh: the same four-box aeroplane the world page draws. */
 export function planeMesh(): AircraftMesh {
-  return aircraftMesh();
+  return beveledAircraftMesh(AIRPLANE_PARTS, 0.025);
 }
 
 export interface PlanePlacement {
@@ -361,10 +373,15 @@ export function vehicleColor(player: { self: boolean; alive: boolean }): Rgb {
  */
 const TRAFFIC_RGB: Record<TrafficTone, Rgb> = {
   white: [241, 245, 249],
-  silver: [148, 163, 184],
-  slate: [71, 85, 105],
-  red: [185, 28, 28],
-  blue: [30, 64, 175],
+  silver: [176, 188, 202],
+  // Slate and blue were the dark half of this palette, and at 0.4 of a light
+  // they came out within a channel or two of the asphalt: a full-size frame
+  // showed a slate car as a silhouette with only its windscreen visible
+  // (2026-12-07). These still read as the dark cars of a street, and a body is
+  // visible against the road it is parked on.
+  slate: [112, 126, 142],
+  red: [196, 48, 48],
+  blue: [58, 101, 190],
 };
 
 /** A traffic car's paint as 0…1 floats, which is what `uniform3f` takes. */
@@ -384,7 +401,7 @@ const POLICE_LIGHT_PARTS: readonly BoxPart[] = [
 ];
 
 export function policeLightMesh(): AircraftMesh {
-  return aircraftMesh(POLICE_LIGHT_PARTS);
+  return beveledAircraftMesh(POLICE_LIGHT_PARTS, 0.01);
 }
 
 /** How long each colour holds before the other takes the bar. */
@@ -396,7 +413,7 @@ export const POLICE_STROBE_MS = 130;
  * Near-black rather than white: at fourteen pixels a white car is the white car
  * already in the traffic, and the whole point of the police is that they are not.
  */
-const POLICE_RGB: Rgb = [15, 23, 42];
+const POLICE_RGB: Rgb = [64, 80, 112];
 
 /** A police car's paint as 0…1 floats, which is what `uniform3f` takes. */
 export function policeColor(): Rgb {
@@ -433,15 +450,19 @@ precision highp float;
 attribute vec3 aPos;
 attribute vec3 aNormal;
 attribute vec3 aColor;
+attribute float aShade;
 uniform mat4 uMatrix;
 uniform mat4 uModel;
 varying vec3 vNormal;
 varying vec3 vColor;
+varying float vShade;
 void main() {
+  vec4 world = uModel * vec4(aPos, 1.0);
   vNormal = mat3(uModel) * aNormal;
   // The attribute is drawn NORMALISED (gl.UNSIGNED_BYTE), so it arrives 0…1.
   vColor = aColor;
-  gl_Position = uMatrix * uModel * vec4(aPos, 1.0);
+  vShade = aShade;
+  gl_Position = uMatrix * world;
 }
 `;
 
@@ -449,17 +470,29 @@ export const VEHICLE_FRAGMENT_SHADER = `
 precision mediump float;
 varying vec3 vNormal;
 varying vec3 vColor;
+varying float vShade;
 uniform vec3 uColor;
 uniform vec3 uLight;
 uniform float uUnlit;
 uniform float uVertexColor;
 void main() {
-  float lambert = max(dot(normalize(vNormal), normalize(uLight)), 0.0);
-  // A car is a shaded box, because that is what makes it read as a body. Paint
-  // is not: a shot is drawn at its own colour on every face (uUnlit = 1), so an
-  // orange ball cannot turn into a brown one on the faces away from the light.
-  float lit = 0.42 + 0.58 * lambert;
+  vec3 n = normalize(vNormal);
+  vec3 l = normalize(uLight);
+  float lambert = max(dot(n, l), 0.0);
+  // Sky above, road below: one Lambert term on a fixed light leaves every box
+  // with no up or down, which is why a black car used to vanish into a road.
+  //
+  // There is deliberately no rim or specular term. Both need the vector to the
+  // camera, and the camera is only recoverable in mercator units, where a
+  // float32 step near 0.14 is about 0.4 m — at an inspection zoom that turned
+  // the highlight into a patchwork across a 4.6 m car. A hemisphere and a
+  // baked crease are a smaller vocabulary that stays correct at every scale.
+  vec3 ambient = mix(vec3(0.34, 0.33, 0.31), vec3(0.52, 0.57, 0.64), 0.5 + 0.5 * n.z);
+  // Baked occlusion: a crease where two parts meet is dark, and smooth-shaded
+  // faces everywhere else. vShade is 1 when the mesh carried no AO at all.
+  float ao = mix(0.55, 1.0, clamp(vShade, 0.0, 1.0));
   vec3 base = mix(uColor, uColor * vColor, uVertexColor);
-  gl_FragColor = vec4(base * mix(lit, 1.0, uUnlit), 1.0);
+  vec3 lit = base * ((ambient + vec3(0.48 * lambert)) * ao);
+  gl_FragColor = vec4(mix(lit, base, uUnlit), 1.0);
 }
 `;

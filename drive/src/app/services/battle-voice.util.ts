@@ -8,10 +8,11 @@
  * over one snapshot. Keeping that arithmetic here, away from the microphone,
  * is what lets the wording be tested without a room or a speaker.
  *
- * `phoenix` is the room's boss id (see `phoenix-model`); a page that asks about
- * it is asking about a player row like any other.
+ * A boss row (see `boss-model`) is a player row like any other; a page that
+ * asks about "the monster" is asking about the city's own foe.
  */
 import type { MultiplayerPlayer, MultiplayerSplat } from './multiplayer.service';
+import { bossKindOf, bossSpokenName, isBossId } from '../components/drive/boss-model';
 import { haversineMetres } from './drive.util';
 
 /** The scoreboard's own arithmetic: 100 paint, a hit costs 34, three wreck it. */
@@ -22,7 +23,7 @@ export type BattleIntent =
   | 'score'
   | 'near'
   | 'hit'
-  | 'phoenix'
+  | 'foe'
   | 'players'
   | 'help'
   | 'quiet'
@@ -34,7 +35,6 @@ export interface BattleState {
   selfId: string | null;
   players: readonly MultiplayerPlayer[];
   splats: readonly MultiplayerSplat[];
-  phoenixId: string;
 }
 
 /** How many more hits this much paint survives (a hit is 34). */
@@ -77,8 +77,8 @@ export function parseBattleIntent(text: string): BattleIntent {
   if (/\b(help|commands|what can i (ask|say))\b/.test(heard)) {
     return 'help';
   }
-  if (/\b(phoenix|boss)\b/.test(heard)) {
-    return 'phoenix';
+  if (/\b(phoenix|godzilla|kong|king kong|monster|boss)\b/.test(heard)) {
+    return 'foe';
   }
   if (/\b(who|what) (hit|tagged|painted|shot) me\b|\blast hit\b|\b(was|am) i (hit|tagged)\b/.test(heard)) {
     return 'hit';
@@ -149,11 +149,9 @@ export function taggedAlert(shooter: string, health: number): string {
     : `Tagged by ${shooter}. ${paint} paint left.`;
 }
 
-/** The callout for the room's boss rising or falling. */
-export function phoenixAlert(aloft: boolean): string {
-  return aloft
-    ? 'The phoenix is aloft. Every hit it lands costs you a point.'
-    : 'The phoenix is down.';
+/** The callout for the room's monster rising or falling, named for the city's own. */
+export function foeAlert(aloft: boolean, name = 'The monster'): string {
+  return aloft ? `${name} is loose. Every hit it lands costs you a point.` : `${name} is down.`;
 }
 
 /** Metres as a driver would say them: close things in metres, far things in miles. */
@@ -174,7 +172,7 @@ function ordinal(value: number): string {
 
 /** The people in the room, the boss excluded: it is not a rival driver. */
 function peopleIn(state: BattleState): MultiplayerPlayer[] {
-  return state.players.filter((player) => player.id !== state.phoenixId);
+  return state.players.filter((player) => !isBossId(player.id));
 }
 
 /**
@@ -197,7 +195,7 @@ export function battleAnswer(intent: BattleIntent, state: BattleState): string |
       return 'Alerts on.';
 
     case 'help':
-      return 'Ask status, score, who is near, who hit me, phoenix, or players. Say quiet to silence alerts.';
+      return 'Ask status, score, who is near, who hit me, the monster, or players. Say quiet to silence alerts.';
 
     case 'status': {
       if (!self) {
@@ -255,7 +253,8 @@ export function battleAnswer(intent: BattleIntent, state: BattleState): string |
         self.bearing,
         bearingBetween(self, nearest.player),
       );
-      const who = nearest.player.id === state.phoenixId ? 'the phoenix' : nearest.player.name;
+      const foeKind = bossKindOf(nearest.player.id);
+      const who = foeKind ? bossSpokenName(foeKind) : nearest.player.name;
       return `${who} is ${distanceText(nearest.metres)} away, at your ${clock}.`;
     }
 
@@ -273,17 +272,17 @@ export function battleAnswer(intent: BattleIntent, state: BattleState): string |
       return `${battleName(state, last.shooter)} hit you ${seconds} second${seconds === 1 ? '' : 's'} ago.`;
     }
 
-    case 'phoenix': {
-      const foe = state.players.find((player) => player.id === state.phoenixId);
+    case 'foe': {
+      const foe = state.players.find((player) => isBossId(player.id));
       if (!foe) {
-        return 'The phoenix is not aloft.';
+        return 'No monster is loose right now.';
       }
       const health = Math.max(0, Math.round(foe.health));
       if (!self) {
-        return `The phoenix is aloft with ${health} percent paint left.`;
+        return `${foe.name} is aloft with ${health} percent paint left.`;
       }
       const away = haversineMetres(self.lat, self.lon, foe.lat, foe.lon);
-      return `The phoenix is aloft with ${health} percent paint left, ${distanceText(away)} away at your ${clockDirection(self.bearing, bearingBetween(self, foe))}. Every hit it lands costs you a point.`;
+      return `${foe.name} is aloft with ${health} percent paint left, ${distanceText(away)} away at your ${clockDirection(self.bearing, bearingBetween(self, foe))}. Every hit it lands costs you a point.`;
     }
 
     case 'players': {

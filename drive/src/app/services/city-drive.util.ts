@@ -810,6 +810,16 @@ export const FREE_ROAM = {
 } as const;
 
 export const FACADE_PATTERN_ID = 'drive-building-facade';
+/**
+ * A second wall pattern, on the other half of the basemap's buildings.
+ *
+ * MapLibre's extrusion pattern is a LAYER paint property, not a feature one,
+ * so one street wearing one image reads as one building repeated. Half the
+ * footprints (by height parity) go to a clone layer with this warmer stone.
+ */
+export const FACADE_PATTERN_B_ID = 'drive-building-facade-b';
+/** The clone layer that carries `FACADE_PATTERN_B_ID`. */
+export const FACADE_VARIETY_LAYER_ID = 'drive-building-facade-b';
 export const STREET_SIGN_IMAGE_ID = 'drive-street-sign';
 export const STREET_FURNITURE_SOURCE = 'drive-street-furniture';
 /** The street trees' own canopy source: a sprite cannot show height. */
@@ -4400,8 +4410,12 @@ export function shelterSummary(shelters: readonly BusShelter[]): string | null {
  * `night` swaps the concrete for dark masonry and lights most of the windows,
  * which is what makes an evening street read as evening rather than as a grey
  * afternoon with the sun switched off.
+ *
+ * `variant` 1 is brick rather than concrete — the same grid with a warmer
+ * stone, so the buildings that wear it are not the ones beside them.
  */
-export function facadePatternImage(night = false): RgbaImage {
+export function facadePatternImage(night = false, variant: 0 | 1 = 0): RgbaImage {
+  const brick = variant === 1;
   const width = 64;
   const height = 64;
   const data = new Uint8ClampedArray(width * height * 4);
@@ -4412,6 +4426,36 @@ export function facadePatternImage(night = false): RgbaImage {
     data[at + 2] = color[2];
     data[at + 3] = color[3];
   };
+  // Two stones, one grid. The brick variant is the same building stock in a
+  // warmer clay, so the two halves of a street do not read as one wall.
+  const floorStone: [number, number, number, number] = night
+    ? brick
+      ? [38, 32, 28, 255]
+      : [44, 46, 52, 255]
+    : brick
+      ? [86, 70, 58, 255]
+      : [91, 99, 108, 255];
+  const mullionStone: [number, number, number, number] = night
+    ? brick
+      ? [54, 46, 40, 255]
+      : [58, 60, 66, 255]
+    : brick
+      ? [112, 92, 76, 255]
+      : [121, 126, 130, 255];
+  const wallStoneLight: [number, number, number, number] = night
+    ? brick
+      ? [84, 68, 56, 255]
+      : [78, 80, 86, 255]
+    : brick
+      ? [186, 148, 124, 255]
+      : [194, 186, 173, 255];
+  const wallStoneDark: [number, number, number, number] = night
+    ? brick
+      ? [70, 56, 46, 255]
+      : [66, 68, 74, 255]
+    : brick
+      ? [164, 128, 106, 255]
+      : [174, 166, 153, 255];
   for (let y = 0; y < height; y += 1) {
     for (let x = 0; x < width; x += 1) {
       const floor = Math.floor(y / 16);
@@ -4420,17 +4464,7 @@ export function facadePatternImage(night = false): RgbaImage {
       // A floor line is darker than an upright mullion, by day and by night.
       const floorLine = y % 16 === 0;
       if (frame) {
-        pixel(
-          x,
-          y,
-          night
-            ? floorLine
-              ? [44, 46, 52, 255]
-              : [58, 60, 66, 255]
-            : floorLine
-              ? [91, 99, 108, 255]
-              : [121, 126, 130, 255],
-        );
+        pixel(x, y, floorLine ? floorStone : mullionStone);
       } else if (x % 16 >= 4 && x % 16 <= 11 && y % 16 >= 4 && y % 16 <= 11) {
         // After dark three quarters of the windows are lit; by day one in four.
         const lit = night ? (floor * 3 + column) % 4 !== 1 : (floor + column) % 4 === 0;
@@ -4449,13 +4483,7 @@ export function facadePatternImage(night = false): RgbaImage {
         pixel(
           x,
           y,
-          night
-            ? (column + floor) % 2
-              ? [66, 68, 74, 255]
-              : [78, 80, 86, 255]
-            : (column + floor) % 2
-              ? [174, 166, 153, 255]
-              : [194, 186, 173, 255],
+          (column + floor) % 2 ? wallStoneDark : wallStoneLight,
         );
       }
     }

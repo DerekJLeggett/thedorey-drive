@@ -6,19 +6,21 @@
  * be here — and it must speak the SAME wire, because the page is the same page:
  *
  *   client → {kind:'join', name, resumeToken, route, mode}
- *            {kind:'input', throttle, brake, steering, fire, rise, lower, seq}
+ *            {kind:'input', throttle, brake, steering, fire, rise, lower, seq, wall}
  *            {kind:'route', route}          (a street for a room between maps)
  *            {kind:'leave'}
  *   server → {kind:'hello', playerId, resumeToken, world:<snapshot + route>}
  *            {kind:'snapshot', tick, players, shots, splats, match}
  *   lobby  → GET /room/status → {room, players:[{name, mode, altitude}], route, tick}
  *
- * A room sometimes has a foe. The PHOENIX is its own thing (see `stepPhoenix`),
- * but it travels as one extra PLAYER ROW with `id: 'phoenix'`, mode `fly` and a
- * health bar — because that is what the page already knows how to draw, name in
- * its hit feed and paint on its scoreboard. It is not in `room.players`, never
- * takes input and cannot be joined: the row is the wire's shape, not an
- * account.
+ * A room sometimes has a foe. WHICH foe is the STREET's own: a Phoenix street
+ * raises the fire bird, a Tokyo street raises Godzilla and a New York street
+ * raises King Kong (`bossOfRoute`). It is its own thing (see `stepPhoenix`), but
+ * it travels as one extra PLAYER ROW whose `id` is the monster's — `phoenix`,
+ * `godzilla` or `kong` — with mode `fly` and a health bar, because that is what
+ * the page already knows how to draw, name in its hit feed and paint on its
+ * scoreboard. It is not in `room.players`, never takes input and cannot be
+ * joined: the row is the wire's shape, not an account.
  *
  * The route travels in `hello`, NOT in every tick. It is up to 400 points and
  * is fixed once the room has one, so putting it in the tick made it 75% of a
@@ -60,12 +62,15 @@
  *   joinable, and `match` in the snapshot is how a page knows the round it is
  *   in, how long is left and who won the last one.
  * - The room is the only authority, and that is the anti-cheat story. A page
- *   sends five booleans and a sequence number; it sends no position, no speed
- *   and no score, and `applyInput` reads exactly those six fields and drops
- *   everything else. A forged `score` in a join is not even read. The flood
- *   guard in `attachRoom` bounds how many messages one socket may push, because
- *   the tick is the only thing this process has to protect: a client that can
- *   send faster than the room steps is a client that can starve it.
+ *   sends six booleans, a steering axis and a sequence number; it sends no
+ *   position, no speed and no score, and `applyInput` reads exactly those and
+ *   drops everything else. The sixth boolean is `wall`, the page's building
+ *   veto: it can refuse a step (the room holds the car) but it cannot take one,
+ *   so a lying page can stop itself and still cannot move itself. A forged
+ *   `score` in a join is not even read. The flood guard in `attachRoom` bounds
+ *   how many messages one socket may push, because the tick is the only thing
+ *   this process has to protect: a client that can send faster than the room
+ *   steps is a client that can starve it.
  */
 import { randomBytes } from 'node:crypto';
 
@@ -141,6 +146,16 @@ export function bankOf(steer, mph) {
 export const CAR_CLEAR_M = 3.6;
 export const STEER_RATE_PER_SEC = 3.2;
 export const STEER_RETURN_PER_SEC = 6.0;
+/**
+ * Degrees per second a car held by a wall veto may turn on the spot.
+ *
+ * A room has no buildings — the PAGE tests those and sends `wall` in its input
+ * frame. A held car has 0 mph, and the room's own yaw is priced by speed, so
+ * without this a vetoed car could never turn away from the wall it refused to
+ * enter. 24°/s is a slow shuffle: enough to escape in a second or two, too slow
+ * to be a turret.
+ */
+export const WALL_TURN_DEG_PER_SEC = 24;
 export const YAW_DEG_PER_SEC = 58;
 export const YAW_FLOOR_MPS = 2.6;
 export const YAW_HALF_MPS = 34;
@@ -197,6 +212,64 @@ export const PHOENIX_WRECK_POINTS = 10;
 export const PHOENIX_ASHES_TICKS = 400;
 /** How far down the room's route it comes up: in view, never on the grid. */
 export const PHOENIX_RISE_AHEAD_M = 90;
+
+/** The monster a Tokyo street raises. */
+export const GODZILLA_ID = 'godzilla';
+/** The monster a New York street raises. */
+export const KONG_ID = 'kong';
+
+/**
+ * The foe each city raises, and how high it rides.
+ *
+ * `altitudeM` is metres above the STREET, and it is what makes the fight read
+ * as the city's own: a bird is airborne over the road, while a kaiju and a
+ * giant ape walk it. Everything else — 900 paint, 18 m/s, a five-ball volley
+ * every 3 s, a point off whoever it paints — is the same fight, because three
+ * separately balanced bosses would be three features instead of one foe with
+ * three faces.
+ */
+export const BOSSES = {
+  [PHOENIX_ID]: { id: PHOENIX_ID, name: 'Phoenix', altitudeM: PHOENIX_ALT_M },
+  [GODZILLA_ID]: { id: GODZILLA_ID, name: 'Godzilla', altitudeM: 0 },
+  [KONG_ID]: { id: KONG_ID, name: 'King Kong', altitudeM: 0 },
+};
+/** A street with no monster of its own keeps the room's fire bird. */
+export const DEFAULT_BOSS = PHOENIX_ID;
+
+/**
+ * The streets that raise a monster of their own, by bounding box.
+ *
+ * A room is handed a ROUTE and nothing else — no city name, no geocode — so the
+ * box is the whole of a city's identity here. The boxes are the downtowns the
+ * page's own city list offers; anywhere else on earth keeps the fire bird
+ * rather than going without a foe.
+ */
+export const BOSS_STREETS = [
+  { boss: PHOENIX_ID, minLat: 33.2, maxLat: 33.9, minLon: -112.5, maxLon: -111.6 },
+  { boss: GODZILLA_ID, minLat: 35.5, maxLat: 35.85, minLon: 139.5, maxLon: 140.0 },
+  { boss: KONG_ID, minLat: 40.45, maxLat: 41.0, minLon: -74.35, maxLon: -73.6 },
+];
+
+/** The monster a street raises: the city's own, or the fire bird. */
+export function bossOfRoute(route) {
+  const head = Array.isArray(route) ? route[0] : null;
+  if (!head || !Number.isFinite(head.lat) || !Number.isFinite(head.lon)) {
+    return DEFAULT_BOSS;
+  }
+  const street = BOSS_STREETS.find(
+    (box) =>
+      head.lat >= box.minLat &&
+      head.lat <= box.maxLat &&
+      head.lon >= box.minLon &&
+      head.lon <= box.maxLon,
+  );
+  return street ? street.boss : DEFAULT_BOSS;
+}
+
+/** The height the room reports for its foe: air for a bird, road for a kaiju. */
+export function bossAltitudeM(kind) {
+  return BOSSES[kind]?.altitudeM ?? PHOENIX_ALT_M;
+}
 /**
  * How many input messages one socket may send before it is closed.
  *
@@ -385,6 +458,8 @@ export function createRoom() {
       endedAtTick: 0,
       winner: null,
     },
+    /** Which monster this street raises (see `bossOfRoute`). */
+    boss: DEFAULT_BOSS,
     /** The foe's own state. `ashes` is the resting state, not a death. */
     phoenix: {
       state: 'ashes',
@@ -430,6 +505,8 @@ function defaultInput() {
     rise: false,
     lower: false,
     seq: 0,
+    /** The page's building veto: see `stepRoom`. */
+    wall: false,
   };
 }
 
@@ -528,6 +605,7 @@ export function provideRoute(room, route) {
     return false;
   }
   room.route = clean;
+  room.boss = bossOfRoute(clean);
   startMatch(room);
   return true;
 }
@@ -628,6 +706,7 @@ export function enter(room, join, nowMs, key = null) {
   const start = room.route[0] ?? incoming[0];
   if (!room.route.length && incoming.length >= 2) {
     room.route = incoming;
+    room.boss = bossOfRoute(incoming);
   }
   const resumeToken = `${room.nextId.toString(16)}-${randomBytes(8).toString('hex')}`;
   const player = playerRecord(
@@ -751,6 +830,9 @@ export function applyInput(room, id, message, nowMs) {
     rise: Boolean(message.rise),
     lower: Boolean(message.lower),
     seq,
+    // The page is the only half that can see a building. This is its veto, and
+    // all it can do is REFUSE a step: a page still cannot move a car.
+    wall: Boolean(message.wall),
   };
   live.lastSeenMs = nowMs;
 }
@@ -822,7 +904,7 @@ export function aimPoint(room, shooterId, altitude, lat, lon, bearing) {
       best = { distance, id };
     }
   }
-  // The bird is a target too, and a generous one: it is 24 m across, so a car
+  // The foe is a target too, and a generous one: it is 24 m across, so a car
   // pointed down the road should not have to thread a 9° cone at its nose.
   const phoenix = room.phoenix;
   if (phoenix?.state === 'aloft') {
@@ -830,14 +912,14 @@ export function aimPoint(room, shooterId, altitude, lat, lon, bearing) {
     const angle = bearingTo(lat, lon, phoenix.lat, phoenix.lon);
     if (away <= SHOT_RANGE_M && angleDelta(bearing, angle) <= AIM_CONE_DEG) {
       if (!best || away < best.distance) {
-        best = { distance: away, id: PHOENIX_ID };
+        best = { distance: away, id: room.boss };
       }
     }
   }
   if (!best) {
     return offset(lat, lon, SHOT_RANGE_M, bearing);
   }
-  if (best.id === PHOENIX_ID) {
+  if (best.id === room.boss) {
     return [phoenix.lat, phoenix.lon];
   }
   const target = room.players.get(best.id);
@@ -982,7 +1064,7 @@ function spitPhoenix(room) {
     room.nextShot += 1;
     room.shots.push({
       id: room.nextShot,
-      shooter: PHOENIX_ID,
+      shooter: room.boss,
       lat: phoenix.lat,
       lon: phoenix.lon,
       altitude: PHOENIX_ALT_M,
@@ -1048,14 +1130,14 @@ export function phoenixRow(room) {
     return null;
   }
   return {
-    id: PHOENIX_ID,
-    name: 'Phoenix',
+    id: room.boss,
+    name: BOSSES[room.boss]?.name ?? 'Phoenix',
     lat: phoenix.lat,
     lon: phoenix.lon,
     bearing: phoenix.bearing,
     speedMph: PHOENIX_SPEED_MPS / 0.44704,
     mode: 'fly',
-    altitude: PHOENIX_ALT_M,
+    altitude: bossAltitudeM(room.boss),
     health: Math.max(1, Math.round((phoenix.health / PHOENIX_MAX_HEALTH) * 100)),
     score: 0,
     lap: 0,
@@ -1110,10 +1192,10 @@ export function stepShots(room, dt, nowMs) {
     let hit = null;
     // The bird's own balls start inside its body; a ball cannot hit the thing
     // that spat it.
-    if (ball.altitude >= -0.3 && ball.shooter !== PHOENIX_ID && room.phoenix?.state === 'aloft') {
+    if (ball.altitude >= -0.3 && ball.shooter !== room.boss && room.phoenix?.state === 'aloft') {
       const away = distanceM(ball.lat, ball.lon, room.phoenix.lat, room.phoenix.lon);
       if (away <= PHOENIX_RADIUS_M) {
-        hit = PHOENIX_ID;
+        hit = room.boss;
       }
     }
     if (ball.altitude >= -0.3 && !hit) {
@@ -1149,7 +1231,7 @@ export function stepShots(room, dt, nowMs) {
     if (!victimId) {
       continue;
     }
-    if (victimId === PHOENIX_ID) {
+    if (victimId === room.boss) {
       // No splat: paint in mid-air is not a thing the page can draw, and the
       // scoreboard's health bar is the feedback that matters.
       damagePhoenix(room, shooterId);
@@ -1159,7 +1241,7 @@ export function stepShots(room, dt, nowMs) {
     if (!victim) {
       continue;
     }
-    const fromFoe = shooterId === PHOENIX_ID;
+    const fromFoe = shooterId === room.boss;
     victim.player.health = Math.max(0, victim.player.health - (fromFoe ? PHOENIX_SHOT_DAMAGE : HIT_DAMAGE));
     const wrecked = victim.player.health === 0;
     if (wrecked) {
@@ -1256,6 +1338,18 @@ export function stepRoom(room, nowMs, onRemoved = null) {
     }
     const mode = modeOf(live.player.mode);
     const ceiling = mode === 'fly' ? FLY_MAX_SPEED_MPH : MAX_SPEED_MPH;
+    // The page saw a building in the way (see `WALL_TURN_DEG_PER_SEC`): hold
+    // the car where it is, keep its speed at zero, and let the wheel answer so
+    // the driver can steer out of the corner it refused to enter. A flier is
+    // never vetoed — it is over the roofs.
+    if (mode === 'drive' && live.input.wall) {
+      live.player.speedMph = 0;
+      live.steer = steerToward(live.steer, live.input.steering, dt);
+      live.player.bearing = norm360(
+        live.player.bearing + live.steer * WALL_TURN_DEG_PER_SEC * dt,
+      );
+      continue;
+    }
     const speed = integrateTo(
       live.player.speedMph,
       live.input.throttle,

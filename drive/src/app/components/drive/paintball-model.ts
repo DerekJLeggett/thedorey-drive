@@ -16,8 +16,8 @@
  * street and a plane above a city are the same problem.
  */
 import type { AircraftMesh, Mat4 } from '../world-view/aircraft-model';
-import { aircraftMesh, aircraftModelMatrix } from '../world-view/aircraft-model';
-import { PHOENIX_ROOM_ID } from './phoenix-model';
+import { aircraftModelMatrix, beveledAircraftMesh } from '../world-view/aircraft-model';
+import { isBossId } from './boss-model';
 
 /**
  * A ball is ONE sphere: an icosahedron subdivided once, in units of its own
@@ -155,7 +155,7 @@ const TURRET_PARTS = [
 ];
 
 export function paintballTurretMesh(): AircraftMesh {
-  return aircraftMesh(TURRET_PARTS);
+  return beveledAircraftMesh(TURRET_PARTS, 0.02);
 }
 
 /**
@@ -325,9 +325,9 @@ export function paintColorFor(shooterId: string | null | undefined): Rgb {
   if (!id) {
     return paintRgb();
   }
-  // The room's foe paints in flame, so a ball coming out of the bird is not
+  // The room's foe paints in flame, so a ball coming out of the monster is not
   // mistaken for a driver's shot — and so the road it splashes stays legible.
-  if (id === PHOENIX_ROOM_ID) {
+  if (isBossId(id)) {
     return [0.98, 0.45, 0.05];
   }
   const numbered = /(\d+)$/.exec(id);

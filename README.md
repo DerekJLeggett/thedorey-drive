@@ -98,8 +98,9 @@ checkpoint laps (+3) and paintballs (60 m/s at 3°, 34 damage, a wreck worth 5,
 respawn after 3 s), and the same 15 s grace window that makes a reload a resume
 rather than a second car. It speaks the wire the page already does —
 `{kind:'join', name, resumeToken, route, mode}`, an input every 33 ms carrying
-`seq`, and `{kind:'hello', playerId, resumeToken, world}` then a `snapshot` every
-50 ms — so the hosted page and the shell's room are one page.
+`seq` (and `wall`, below), and `{kind:'hello', playerId, resumeToken, world}`
+then a `snapshot` every 50 ms — so the hosted page and the shell's room are one
+page.
 
 The route travels ONCE, in that `hello`. It is up to 400 points and is fixed
 once the room has one, so repeating it in every snapshot made it 75% of a
@@ -107,6 +108,17 @@ once the room has one, so repeating it in every snapshot made it 75% of a
 50 ms and ~3.4 Mbit/s of egress each, for a street that never moved. A tick now
 carries `route` only on the tick where the room adopts a street, and a page reads
 an absent `route` as unchanged.
+
+The one thing a room cannot see is a building: it has a route and a tick, not
+map data. So the PAGE tests the extrusions it already draws and sends `wall` in
+the input frame when the next step would enter a footprint. The room's answer is
+to hold the car — 0 mph, position unchanged — and to let the wheel turn it on the
+spot (`WALL_TURN_DEG_PER_SEC`), because the room's own yaw is priced by speed and
+a car stopped nose-on could otherwise never leave the corner it refused to
+enter. A page still cannot move a car, only refuse to move one, so the room
+remains the authority. The desktop shell's Rust room reads the field as absent
+(serde ignores it), so that room still drives through buildings until it holds
+the same veto.
 
 ### One street at a time: five minutes, then a winner
 
@@ -156,35 +168,43 @@ resource here, and `DRIVE_ROOM_URL` is the only way to run a second room.
 
 ### A common foe, now and then
 
-Players fight each other, and sometimes they face the same thing. After 20 s of
-ashes a **phoenix** rises out of the road the room is racing on and patrols it at
-18 m/s. Every 3 s it spits a five-ball fan down the street at whoever is nearest:
-20 damage, and — the reason it exists — **one point off the score of every car it
-paints**. Put 900 damage into it between you and it comes apart; the car that
-lands the last ball takes 10 points, and it is ashes for the next 20 s before it
-rises again.
+Players fight each other, and sometimes they face the same thing. Which thing is
+the **street's own**: a Phoenix street raises its fire bird (`phoenix`), a Tokyo
+street raises Godzilla (`godzilla`) and a New York street raises King Kong
+(`kong`) — read off the route's first point by `bossOfRoute`, because a room is
+handed a route and no city name — and anywhere else keeps the fire bird.
 
-It travels as one extra row in `players` (`id: 'phoenix'`, mode `fly`, health as
-a percentage) — that is the whole wire contract. It is not in `room.players`,
-takes no input, cannot be joined, and never appears in `/room/status`: the lobby
-lists people. Its balls are ordinary room balls with `shooter: 'phoenix'`, so
-they are drawn, stepped and broken by the same code as anyone else's, and a
-car's ball that reaches its 12 m body breaks on it. A room with no street, or
-with nobody in it, keeps its ashes cold.
+After 20 s of ashes the monster rises out of the road the room is racing on and
+patrols it at 18 m/s. Every 3 s it spits a five-ball fan down the street at
+whoever is nearest: 20 damage, and — the reason it exists — **one point off the
+score of every car it paints**. Put 900 damage into it between you and it comes
+apart; the car that lands the last ball takes 10 points, and it is ashes for the
+next 20 s before it rises again.
 
-The page draws it as a BIRD (`drive/src/app/components/drive/phoenix-model.ts`):
-a body of boxes and two wings that beat from the shoulder, at the room's own
-24 m span, so the silhouette and the hit box agree. It is taken out of the
-player count and given its own boss bar across the stage — a solo room reads
-"1 player" — and the rising and the falling are announced in the page's own note
-line. A page that does not know the id still draws the row as a flier, which is
-why the row is the wire and the bird is the drawing.
+It travels as one extra row in `players` (`id: 'phoenix' | 'godzilla' | 'kong'`,
+mode `fly`, health as a percentage) — that is the whole wire contract. It is not
+in `room.players`, takes no input, cannot be joined, and never appears in
+`/room/status`: the lobby lists people. Its balls are ordinary room balls with
+the monster's `shooter` id, so they are drawn, stepped and broken by the same
+code as anyone else's, and a car's ball that reaches its 12 m body breaks on it.
+A room with no street, or with nobody in it, keeps its ashes cold.
+
+The page draws each city's monster as its own model
+(`drive/src/app/components/drive/boss-model.ts`): the bird's two wings beat from
+the shoulder at 24 m across, Godzilla stands 30 m tall with its feet on the road
+and its arms swinging, King Kong 26 m with its arms nearly to the tarmac. The
+model's size and the room's 12 m hit radius are chosen together, so the
+silhouette and the hit box agree. The foe is taken out of the player count and
+given its own boss bar across the stage — a solo room reads "1 player" — and the
+rising and the falling are announced in the page's own note line, named for the
+monster the street raised. A page that does not know the id still draws the row
+as a flier, which is why the row is the wire and the monster is the drawing.
 
 ### Talking to the battle
 
 In a room the page answers questions about the fight by voice. Press **V** (or
 **🎙 Voice** beside Stop) and ask "how much paint have I got", "who's winning",
-"who's near me", "who hit me", "is the phoenix up" or "players". The answer is
+"who's near me", "who hit me", "is the monster up" or "players". The answer is
 arithmetic over the room's own snapshot — paint, points, positions and splats —
 so it cannot disagree with the scoreboard, and it costs no model turn.
 
@@ -199,7 +219,7 @@ shell's own whisper install and TTS instead, and a battle question said to the
 global "Hey Dorey" assistant is routed into the page.
 
 Alerts are spoken too: being tagged ("Tagged by X. 66 paint left."), being
-wrecked, and the phoenix rising or falling. **🔇** mutes them, and the choice
+wrecked, and the monster rising or falling. **🔇** mutes them, and the choice
 survives a reload. On the hosted page **👂 Wake** opens a hands-free loop: an
 energy VAD cuts utterances out of the microphone stream and the same in-page
 Whisper hears them, but nothing is answered unless "Hey Dorey" was said (or a
@@ -282,7 +302,7 @@ so reading `stats.json` does not hand anyone a working identity:
 | `playedMs`, `sessions` | time in the room, and how many visits added up to it |
 | `points`, `bestScore` | points earned in total, and the best single room |
 | `laps`, `hits`, `wrecks`, `shots` | the room's own counters |
-| `foeWrecks` | kills on the phoenix, apart from car wrecks (the 🔥 column) |
+| `foeWrecks` | kills on the room's monster, apart from car wrecks (the 🔥 column) |
 
 Reports are deltas, which is what makes the bookkeeping idempotent: a `leave`
 message followed by the socket closing, an eviction fifteen seconds after a

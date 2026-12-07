@@ -22,14 +22,14 @@
  */
 import { Injectable, effect, inject, signal } from '@angular/core';
 
-import { PHOENIX_ROOM_ID } from '../components/drive/phoenix-model';
+import { isBossId } from '../components/drive/boss-model';
 import { NativeBridgeService } from './native-bridge.service';
 import { MultiplayerService } from './multiplayer.service';
 import {
   battleAnswer,
   battleName,
   parseBattleIntent,
-  phoenixAlert,
+  foeAlert,
   taggedAlert,
 } from './battle-voice.util';
 import type { BattleState } from './battle-voice.util';
@@ -167,7 +167,9 @@ export class BattleVoiceService {
   private lastSpokeAtMs = 0;
   private seeded = false;
   private lastSplatId = 0;
-  private phoenixWasAloft = false;
+  private foeWasAloft = false;
+  /** The last monster seen, so a fall can name it after its row is gone. */
+  private foeName = 'The monster';
 
   private handsFreeStream: MediaStream | null = null;
   private handsFreeContext: AudioContext | null = null;
@@ -201,14 +203,14 @@ export class BattleVoiceService {
 
       if (!selfId) {
         this.seeded = false;
-        this.phoenixWasAloft = false;
+        this.foeWasAloft = false;
         return;
       }
 
       if (!this.seeded) {
         this.seeded = true;
         this.lastSplatId = splats.reduce((best, splat) => Math.max(best, splat.id), 0);
-        this.phoenixWasAloft = players.some((player) => player.id === PHOENIX_ROOM_ID);
+        this.foeWasAloft = players.some((player) => isBossId(player.id));
         return;
       }
 
@@ -226,10 +228,14 @@ export class BattleVoiceService {
         }
       }
 
-      const aloft = players.some((player) => player.id === PHOENIX_ROOM_ID);
-      if (aloft !== this.phoenixWasAloft) {
-        this.phoenixWasAloft = aloft;
-        this.announce(phoenixAlert(aloft));
+      const foe = players.find((player) => isBossId(player.id));
+      const aloft = foe !== null;
+      if (foe) {
+        this.foeName = foe.name;
+      }
+      if (aloft !== this.foeWasAloft) {
+        this.foeWasAloft = aloft;
+        this.announce(foeAlert(aloft, this.foeName));
       }
     });
   }
@@ -706,7 +712,7 @@ export class BattleVoiceService {
    * Is this transcript just the answer still in the air?
    *
    * An always-on microphone hears the speaker, and an answer that names the
-   * phoenix would otherwise ask about it again for ever. A generous tail plus
+   * monster would otherwise ask about it again for ever. A generous tail plus
    * the words themselves: a real follow-up seconds later is still answered.
    */
   private echoesAnswer(heard: string): boolean {
@@ -733,7 +739,6 @@ export class BattleVoiceService {
       selfId: this.multiplayer.playerId(),
       players: this.multiplayer.players(),
       splats: this.multiplayer.splats(),
-      phoenixId: PHOENIX_ROOM_ID,
     };
   }
 }

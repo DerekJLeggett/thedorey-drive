@@ -33,7 +33,7 @@ interface BoxPart {
   size: readonly [number, number, number];
 }
 
-const AIRPLANE_PARTS: readonly BoxPart[] = [
+export const AIRPLANE_PARTS: readonly BoxPart[] = [
   // Fuselage: 1.0 long along the flight axis, a little taller than it is wide.
   { center: [0, 0, 0], size: [0.16, 1.0, 0.18] },
   // Main wings, swept nowhere (a box) and thin.
@@ -48,6 +48,25 @@ export interface AircraftMesh {
   positions: Float32Array;
   normals: Float32Array;
   indices: Uint16Array;
+  /**
+   * Per-vertex ambient occlusion: 1 is open sky, lower is a crease. Optional,
+   * because the aeroplane and the paintball are built by other paths; a mesh
+   * without it is drawn at full shade.
+   */
+  shade?: Float32Array;
+  /**
+   * Each part's slice of the vertex arrays, in part order.
+   *
+   * A palette is assigned per PART (the far car's body is white, its glass is
+   * dark), and a beveled part does not have the fixed 24 vertices a hard box
+   * has. The range is what keeps a palette correct whatever the geometry costs.
+   */
+  ranges?: readonly MeshRange[];
+}
+
+export interface MeshRange {
+  start: number;
+  count: number;
 }
 
 /**
@@ -137,6 +156,226 @@ export function aircraftMesh(parts: readonly BoxPart[] = AIRPLANE_PARTS): Aircra
     indices: new Uint16Array(indices),
   };
 }
+
+type Vec3 = [number, number, number];
+
+function cross3(a: Vec3, b: Vec3): Vec3 {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+}
+
+function normal3(a: Vec3): Vec3 {
+  const length = Math.hypot(a[0], a[1], a[2]) || 1;
+  return [a[0] / length, a[1] / length, a[2] / length];
+}
+
+function dot3(a: Vec3, b: Vec3): number {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+/** The six quads of a hard box, in the part's own centred coordinates. */
+function boxPolys(half: Vec3): Vec3[][] {
+  const polys: Vec3[][] = [];
+  for (let axis = 0; axis < 3; axis += 1) {
+    const j = (axis + 1) % 3;
+    const k = (axis + 2) % 3;
+    for (const sign of [-1, 1]) {
+      polys.push(
+        ([
+          [-1, -1],
+          [1, -1],
+          [1, 1],
+          [-1, 1],
+        ] as const).map(([sj, sk]) => {
+          const point: Vec3 = [0, 0, 0];
+          point[axis] = sign * half[axis];
+          point[j] = sj * half[j];
+          point[k] = sk * half[k];
+          return point;
+        }),
+      );
+    }
+  }
+  return polys;
+}
+
+/**
+ * A box with its twelve edges and eight corners chamfered.
+ *
+ * A chamfer is what turns a box into something with a silhouette: the narrow
+ * strip along every edge catches the light at its own angle, so a car or a
+ * kaiju reads as an object with thickness instead of a flat cut-out. It is the
+ * cheapest version of that — one extra triangle per edge and one per corner,
+ * 44 triangles a part against 12 — and it is built FLAT at each face and each
+ * chamfer, because a smooth normal would smear the highlight away and the sharp
+ * step between two tones is exactly what the eye reads as an edge.
+ *
+ * The outer dimensions are untouched (the face planes stay at ±half), so a
+ * beveled boss is still the 24 m wide bird and the 30 m tall kaiju the room's
+ * hit box promises.
+ */
+function chamferPolys(half: Vec3, radius: number): Vec3[][] {
+  if (!(radius > 1e-6)) {
+    return boxPolys(half);
+  }
+  const r = Math.max(0, Math.min(radius, 0.45 * Math.min(half[0], half[1], half[2])));
+  const inner: Vec3 = [half[0] - r, half[1] - r, half[2] - r];
+  const polys: Vec3[][] = [];
+  // The six faces: each plane moved in by the chamfer on its two other axes.
+  for (let axis = 0; axis < 3; axis += 1) {
+    const j = (axis + 1) % 3;
+    const k = (axis + 2) % 3;
+    for (const sign of [-1, 1]) {
+      polys.push(
+        ([
+          [-1, -1],
+          [1, -1],
+          [1, 1],
+          [-1, 1],
+        ] as const).map(([sj, sk]) => {
+          const point: Vec3 = [0, 0, 0];
+          point[axis] = sign * half[axis];
+          point[j] = sj * inner[j];
+          point[k] = sk * inner[k];
+          return point;
+        }),
+      );
+    }
+  }
+  // The twelve edges: a quad from one face's edge to the neighbouring face's.
+  // Ordered I(-k), J(-k), J(+k), I(+k), which walks around the strip rather
+  // than across it (a fan of a crossed quad would fold it in half).
+  for (let i = 0; i < 3; i += 1) {
+    for (let j = i + 1; j < 3; j += 1) {
+      const k = 3 - i - j;
+      for (const si of [-1, 1]) {
+        for (const sj of [-1, 1]) {
+          const onFace = (sk: number): Vec3[] => {
+            const onFaceI: Vec3 = [0, 0, 0];
+            onFaceI[i] = si * half[i];
+            onFaceI[j] = sj * inner[j];
+            onFaceI[k] = sk * inner[k];
+            const onFaceJ: Vec3 = [0, 0, 0];
+            onFaceJ[i] = si * inner[i];
+            onFaceJ[j] = sj * half[j];
+            onFaceJ[k] = sk * inner[k];
+            return [onFaceI, onFaceJ];
+          };
+          const [a0, b0] = onFace(-1);
+          const [a1, b1] = onFace(1);
+          polys.push([a0, b0, b1, a1]);
+        }
+      }
+    }
+  }
+  // The eight corners: one triangle each, joining the three chamfers there.
+  for (const sx of [-1, 1]) {
+    for (const sy of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        polys.push([
+          [sx * half[0], sy * inner[1], sz * inner[2]],
+          [sx * inner[0], sy * half[1], sz * inner[2]],
+          [sx * inner[0], sy * inner[1], sz * half[2]],
+        ]);
+      }
+    }
+  }
+  return polys;
+}
+
+/** How far a vertex may reach into another part's box and still be shaded dark. */
+const AO_REACH = 0.02;
+
+/**
+ * The beveled version of `aircraftMesh`, with baked ambient occlusion.
+ *
+ * `bevel` is in the model's own units (a car is 1.0 long, a boss 1.0 tall), so
+ * the same number gives a 4.6 cm car edge and a 30 cm monster edge. A part too
+ * thin for that gets the largest chamfer it can hold instead of an inverted one.
+ *
+ * Occlusion is baked per vertex and costs nothing at draw time: a vertex inside
+ * (or touching) another part's box is darkened, and so is any downward face.
+ * That is what hides the seams where one box is pushed into another — the tell
+ * of a low-poly model is not the polygon count, it is a bright crease at every
+ * joint.
+ */
+export function beveledAircraftMesh(
+  parts: readonly BoxPart[],
+  bevel = 0.02,
+): AircraftMesh {
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const indices: number[] = [];
+  const shade: number[] = [];
+  const ranges: MeshRange[] = [];
+  parts.forEach((part, partIndex) => {
+    const half: Vec3 = [part.size[0] / 2, part.size[1] / 2, part.size[2] / 2];
+    const start = positions.length / 3;
+    for (const poly of chamferPolys(half, bevel)) {
+      // Into the part's own place, then wound outward (a chamfer's quad can be
+      // built either way round; the centroid is what says which is out).
+      const points: Vec3[] = poly.map(([x, y, z]) => [
+        x + part.center[0],
+        y + part.center[1],
+        z + part.center[2],
+      ]);
+      let normal = normal3(cross3(
+        [points[1][0] - points[0][0], points[1][1] - points[0][1], points[1][2] - points[0][2]],
+        [points[2][0] - points[0][0], points[2][1] - points[0][1], points[2][2] - points[0][2]],
+      ));
+      const centroid: Vec3 = [0, 0, 0];
+      for (const point of points) {
+        centroid[0] += point[0] / points.length;
+        centroid[1] += point[1] / points.length;
+        centroid[2] += point[2] / points.length;
+      }
+      const outward: Vec3 = [
+        centroid[0] - part.center[0],
+        centroid[1] - part.center[1],
+        centroid[2] - part.center[2],
+      ];
+      if (dot3(normal, outward) < 0) {
+        points.reverse();
+        normal = [-normal[0], -normal[1], -normal[2]];
+      }
+      const base = positions.length / 3;
+      for (const point of points) {
+        positions.push(point[0], point[1], point[2]);
+        normals.push(normal[0], normal[1], normal[2]);
+        let buried = 0;
+        parts.forEach((other, otherIndex) => {
+          if (otherIndex === partIndex) {
+            return;
+          }
+          if (
+            Math.abs(point[0] - other.center[0]) <= other.size[0] / 2 + AO_REACH &&
+            Math.abs(point[1] - other.center[1]) <= other.size[1] / 2 + AO_REACH &&
+            Math.abs(point[2] - other.center[2]) <= other.size[2] / 2 + AO_REACH
+          ) {
+            buried += 1;
+          }
+        });
+        let occlusion = 1 - Math.min(0.5, buried * 0.22);
+        if (normal[2] < -0.45) {
+          occlusion *= 0.8;
+        }
+        shade.push(Math.max(0.35, Math.min(1, occlusion)));
+      }
+      for (let corner = 1; corner < points.length - 1; corner += 1) {
+        indices.push(base, base + corner, base + corner + 1);
+      }
+    }
+    ranges.push({ start, count: positions.length / 3 - start });
+  });
+  return {
+    positions: new Float32Array(positions),
+    normals: new Float32Array(normals),
+    indices: new Uint16Array(indices),
+    shade: new Float32Array(shade),
+    ranges,
+  };
+}
+
+
 
 /** A column-major 4x4, which is what WebGL's `uniformMatrix4fv` reads. */
 export type Mat4 = Float32Array;

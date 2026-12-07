@@ -457,3 +457,33 @@ test('a round’s points reach a player’s record before the next round wipes t
   assert.equal(paid, 5, 'the round’s five points are written down once');
   hub.stop();
 });
+
+test('a page’s wall veto holds a car, and the wheel still answers', () => {
+  const room = createRoom();
+  const entered = enter(room, { name: 'A', route: routeOf(40) }, 0);
+  const live = room.players.get(entered.id);
+  const start = { lat: live.player.lat, lon: live.player.lon };
+  const startBearing = live.player.bearing;
+
+  // The page saw a building in the step: the room holds the car where it is.
+  applyInput(
+    room,
+    entered.id,
+    { kind: 'input', seq: 1, throttle: true, wall: true, steering: 1 },
+    0,
+  );
+  for (let tick = 0; tick < 40; tick += 1) {
+    stepRoom(room, tick * TICK_MS);
+  }
+  assert.equal(live.player.speedMph, 0, 'a vetoed car does not move');
+  assert.equal(live.player.lat, start.lat);
+  assert.equal(live.player.lon, start.lon);
+  // ...but its wheel answers, or a car stopped nose-on could never steer out.
+  assert.ok(live.player.bearing > startBearing, 'the wheel turns a held car');
+
+  // Once the way is clear, the same throttle drives again.
+  applyInput(room, entered.id, { kind: 'input', seq: 2, throttle: true, wall: false }, 2_100);
+  stepRoom(room, 2_150);
+  assert.ok(live.player.speedMph > 0, 'the car drives once the veto is gone');
+  assert.notEqual(live.player.lat, start.lat);
+});

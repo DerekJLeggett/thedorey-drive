@@ -21,7 +21,7 @@
  * WebGL, and the mesh, the size and the yaw are data a unit test can hold.
  */
 import type { AircraftMesh, Mat4 } from '../world-view/aircraft-model';
-import { aircraftMesh } from '../world-view/aircraft-model';
+import { beveledAircraftMesh } from '../world-view/aircraft-model';
 import type { StreetFurniture } from '../../services/city-drive.util';
 import type { VehiclePlacement } from './vehicle-model';
 import { vehicleModelMatrix } from './vehicle-model';
@@ -63,7 +63,9 @@ const HYDRANT_PARTS: readonly BoxPart[] = [
 
 /** The hydrant mesh: one unit tall, standing on z = 0. */
 export function hydrantMesh(): AircraftMesh {
-  return aircraftMesh(HYDRANT_PARTS);
+  // A hydrant is a casting, so the edges of its boxes get a chamfer: at the
+  // hood camera the rounding is most of what separates it from a bollard.
+  return beveledAircraftMesh(HYDRANT_PARTS, 0.03);
 }
 
 /**

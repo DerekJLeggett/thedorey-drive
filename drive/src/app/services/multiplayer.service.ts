@@ -61,6 +61,12 @@ export interface MultiplayerInput {
   /** Climb and descend: Up/Down while flying, unused by a car. */
   rise: boolean;
   lower: boolean;
+  /**
+   * The page's building veto: the step this input would take enters a
+   * footprint. A room has no map, so the page is the only half that can see
+   * one; the room's answer is to hold the car, never to move it.
+   */
+  wall: boolean;
 }
 
 /**
@@ -223,6 +229,7 @@ export class MultiplayerService {
     fire: false,
     rise: false,
     lower: false,
+    wall: false,
   };
   private sequence = 0;
   private reconnectDelayMs = 350;
@@ -260,6 +267,7 @@ export class MultiplayerService {
       fire: Boolean(input.fire),
       rise: Boolean(input.rise),
       lower: Boolean(input.lower),
+      wall: Boolean(input.wall),
     };
   }
 

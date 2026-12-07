@@ -521,8 +521,8 @@
                made a solo room read "2 players", and a health bar in the list
                beside the drivers would imply you can race it. -->
           @if (foe(); as boss) {
-            <aside class="drive-boss" aria-label="Phoenix">
-              <strong>🔥 The phoenix is aloft</strong>
+            <aside class="drive-boss" [attr.aria-label]="boss.name">
+              <strong>{{ bossEmblem(boss.id) }} {{ boss.name }} is aloft</strong>
               <span class="drive-boss__health" [title]="boss.health + '% of its paint left'">
                 <span
                   class="drive-boss__health-fill"
@@ -978,7 +978,7 @@
               "
               [title]="
                 battle.canAsk()
-                  ? 'Ask about the battle: status, score, who is near, who hit me, phoenix. V asks too.'
+                  ? 'Ask about the battle: status, score, who is near, who hit me, the monster. V asks too.'
                   : 'Voice questions need Chrome or Edge; the alerts still speak.'
               "
             >
