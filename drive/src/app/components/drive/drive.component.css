@@ -311,7 +311,13 @@
 .drive-page--immersive .drive-panel--stage {
   position: fixed;
   z-index: 20;
-  inset: var(--app-header-height) 0 0;
+  /* `--app-header-height` is the shell's; a page with no shell header (this
+     standalone build, or a host that mounts the drive alone) has no such
+     variable, and an unresolvable `var()` makes the whole `inset` declaration
+     invalid — the fixed panel then falls back to `inset: auto` and collapses to
+     0x0, which paints as a blank screen the moment a drive goes immersive.
+     Zero is the right offset for a page whose header is nothing. */
+  inset: var(--app-header-height, 0px) 0 0;
   margin: 0;
   padding: 0;
   border: 0;
