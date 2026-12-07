@@ -453,6 +453,37 @@ const TRIGGER_DEAD_ZONE = 0.02;
 const SLIDE_TURNS = [18, -18, 36, -36, 54, -54] as const;
 
 /**
+ * The car's own outline, as tested against building footprints and traffic.
+ *
+ * A 4.6 m car used to be sampled as a 1.9 m LINE across its centre — no length
+ * at all — so the nose buried itself ~2.3 m into a wall before anything
+ * "entered" a footprint, and a corner hit at an angle could slip between the
+ * samples entirely (bench 2026-12-07: the chip appeared only when the car's
+ * centre reached the wall, at 73 mph). The corners are pulled a little inside
+ * the real bumpers, so brushing a kerb is still a brush rather than a crash.
+ */
+const CAR_BODY = {
+  halfLengthM: 2.15,
+  halfWidthM: 0.85,
+} as const;
+
+/** The car's centre and its four corners, in the order `enteredFootprint` pairs. */
+function carBodyPoints(
+  lat: number,
+  lon: number,
+  bearing: number,
+): { lat: number; lon: number }[] {
+  const points: { lat: number; lon: number }[] = [{ lat, lon }];
+  for (const along of [CAR_BODY.halfLengthM, -CAR_BODY.halfLengthM]) {
+    const end = offsetPoint(lat, lon, along, bearing);
+    for (const side of [-CAR_BODY.halfWidthM, CAR_BODY.halfWidthM]) {
+      points.push(offsetPoint(end.lat, end.lon, side, bearing + (side >= 0 ? 90 : -90)));
+    }
+  }
+  return points;
+}
+
+/**
  * Overture buildings, when this box was given a PMTiles file.
  *
  * The basemap's footprints are OpenStreetMap's, and they are missing or flat in
@@ -1926,9 +1957,19 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
    * so it collides with none: a wall around something invisible is worse than
    * nothing to hit.
    */
-  private trafficBlockedAt(point: { lat: number; lon: number }): boolean {
+  private trafficBlockedAt(point: { lat: number; lon: number }, bearing: number): boolean {
     const cars = this.vehicle3d?.traffic;
-    return !!cars?.length && trafficHitAt(cars, point.lat, point.lon);
+    if (!cars?.length) {
+      return false;
+    }
+    // The bumper, as well as the middle. A radius around the centre alone is
+    // priced for two cars side by side, not nose to tail: 2.4 m from centre to
+    // centre is inside the other car's bonnet, so a head-on hit landed late
+    // enough to be a pass-through on screen.
+    const nose = offsetPoint(point.lat, point.lon, CAR_BODY.halfLengthM, bearing);
+    return (
+      trafficHitAt(cars, point.lat, point.lon) || trafficHitAt(cars, nose.lat, nose.lon)
+    );
   }
 
   /** One frame of engine and brake, if the sound is on and a drive is running. */
@@ -2316,15 +2357,18 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     const stepM = candidateMetres - previousMetres;
     const candidate = offsetPoint(currentLat, currentLon, stepM, frame.moveBearing);
     this.speed.set(mph);
+    // Gated on the STEP, not the speed: a car crawling at 0.5 mph went through
+    // walls because a speed gate is a hole you can drive through slowly.
     const blocked =
-      Math.abs(mph) > 1 &&
+      Math.abs(stepM) > 0.005 &&
       this.buildingCollisionAt(candidate, nextBearing, now, true, {
         lat: currentLat,
         lon: currentLon,
       });
     // The road's own cars are solid too, but they MOVE: a wall is scraped past
     // (`slideAround`), a car is hit and the traffic moves on.
-    const trafficHit = !blocked && Math.abs(mph) > 1 && this.trafficBlockedAt(candidate);
+    const trafficHit =
+      !blocked && Math.abs(mph) > 1 && this.trafficBlockedAt(candidate, frame.moveBearing);
     const slide = blocked
       ? this.slideAround(currentLat, currentLon, stepM, nextBearing, now)
       : null;
@@ -6175,10 +6219,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     }
 
     this.lastCollisionCheck = now;
-    const body = (lat: number, lon: number) =>
-      [-0.95, 0, 0.95].map((side) =>
-        offsetPoint(lat, lon, Math.abs(side), bearing + (side >= 0 ? 90 : -90)),
-      );
+    const body = (lat: number, lon: number) => carBodyPoints(lat, lon, bearing);
     const samples = body(candidate.lat, candidate.lon);
     const before = from ? body(from.lat, from.lon) : [];
     const projected = [...samples, ...before].map((point) =>
@@ -6204,8 +6245,27 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
           positionInGeometry(point.lon, point.lat, feature.geometry),
         );
       // Entering a footprint stops the step; a footprint the car is already
-      // overlapping does not, or a swiped car could never drive out of it.
-      return enteredFootprint(samples, before, inside);
+      // overlapping does not, or a swiped car could never drive out of it —
+      // but "already overlapping" was also the hole a whole building could be
+      // driven through: once the centre was inside (a crawl under the old speed
+      // gate, a gap between samples, a tile that had not landed), every further
+      // frame was "no entry" and the rest of the block was free.
+      if (enteredFootprint(samples, before, inside)) {
+        return true;
+      }
+      if (!inside(samples[0])) {
+        return false;
+      }
+      // Inside a footprint and still advancing into it: a wall behind the car
+      // must not hold it, a wall in front must. This is the escape hatch that
+      // keeps a car from being welded into an overhang it spawned under.
+      const deeper = offsetPoint(
+        candidate.lat,
+        candidate.lon,
+        CAR_BODY.halfLengthM * 2 + 1,
+        bearing,
+      );
+      return inside(deeper);
     } catch {
       // A tile mid-refresh or a style reload is not a collision.
       return false;
