@@ -218,6 +218,16 @@ function serveStatic(pathname, response) {
 }
 
 const server = createServer(async (request, response) => {
+  // Cross-origin isolation, so the page's local Whisper can use threaded WASM
+  // (SharedArrayBuffer) and WebGPU's compute path instead of the single-thread
+  // fallback. Every asset this host serves is same-origin, and the page's map
+  // and weather fetches are CORS reads; the one third-party image (Google's
+  // favicon service) is already proxied under /api/logo, so require-corp does
+  // not strand a resource.
+  response.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  response.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
+  response.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+
   // The request line is whatever the client sent, and two ordinary shapes throw:
   // `GET // HTTP/1.1` parses as a protocol-relative URL with no host, and a bad
   // escape (`/%E0`) refuses to decode. Both were an uncaught `TypeError` that
