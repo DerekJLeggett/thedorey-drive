@@ -314,8 +314,13 @@ export const FLIGHT = {
    * attitude.
    */
   pitchPerDegree: 1,
-  /** The horizon is as far as this camera looks; past it is sky a map cannot draw. */
-  maxPitch: 80,
+  /**
+   * MapLibre's own limit (see `LOOK.maxPitch`) and the street camera's angle,
+   * so a plane at the road IS the street camera. At 80 this clamp flattened
+   * that 85 by five degrees, which is a visible jump for a room that joins as
+   * flying after driving.
+   */
+  maxPitch: 85,
 } as const;
 
 /**
