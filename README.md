@@ -226,7 +226,10 @@ browser downloads. Nothing is uploaded and there is no second renderer: it is th
 picture on screen, taken by the page's own encoder. The cap is one match — five
 minutes — because a longer clip is more blob than a tab should hold, and the take
 stops itself at the cap. The saved name follows the container the recorder
-actually chose, so an `.mp4` is never announced as a `.webm`.
+actually chose, so an `.mp4` is never announced as a `.webm` — and a take the
+browser encoded nothing for (a canvas it will not capture, which is what a
+software-rendered WebGL surface does) says "nothing was recorded" instead of
+naming a file that was never written.
 
 **MP4 first, and H.264 in it.** The recorder asks for `video/mp4;codecs=avc1`
 before any WebM type, because H.264 in an MP4 is the file that opens in

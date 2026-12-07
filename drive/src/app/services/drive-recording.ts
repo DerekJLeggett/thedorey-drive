@@ -132,6 +132,8 @@ export class DriveRecorder {
   private chunks: Blob[] = [];
   private startedAtMs = 0;
   private name = '';
+  /** How `stop()` hears whether a file was written (see `finish`). */
+  private resolveStop: ((name: string | null) => void) | null = null;
   /** The container the recorder says it is writing, for the file's name. */
   private mimeType = '';
 
@@ -193,16 +195,24 @@ export class DriveRecorder {
     return true;
   }
 
-  /** Stop and save. Null when nothing was recording; else the file's name. */
-  stop(): string | null {
+  /**
+   * Stop and save.
+   *
+   * Resolves with the file's name, or null when NOTHING was captured — the
+   * browser can hand over a zero-byte chunk when it will not encode the canvas
+   * (a software-rendered WebGL surface does exactly that), and a page that
+   * announced a save anyway would be lying about the one thing the press was
+   * for. The save happens on the recorder's own `stop` event, which is where
+   * the last chunk arrives, so the answer waits for it.
+   */
+  stop(): Promise<string | null> {
     const media = this.media;
     if (!media) {
-      return null;
+      return Promise.resolve(null);
     }
-    const name = withRecordingExtension(
-      this.name || recordingFileName(new Date()),
-      this.mimeType,
-    );
+    const answer = new Promise<string | null>((resolve) => {
+      this.resolveStop = resolve;
+    });
     if (media.state !== 'inactive') {
       // The recorder's own `stop` event writes the file, once the last chunk
       // has been handed over.
@@ -210,7 +220,7 @@ export class DriveRecorder {
     } else {
       this.finish();
     }
-    return name;
+    return answer;
   }
 
   private finish(): void {
@@ -222,18 +232,24 @@ export class DriveRecorder {
       this.name || recordingFileName(new Date()),
       mimeType,
     );
+    const resolve = this.resolveStop;
     this.media = null;
     this.chunks = [];
     this.stream = null;
     this.name = '';
     this.mimeType = '';
+    this.resolveStop = null;
     if (stream) {
       stopTracks(stream);
     }
     if (!chunks.length) {
+      // No frames, no file. `stop()` says so rather than naming a file that
+      // was never written.
+      resolve?.(null);
       return;
     }
     const type = media?.mimeType || mimeType || 'video/webm';
     saveBlob(new Blob(chunks, { type }), name);
+    resolve?.(name);
   }
 }

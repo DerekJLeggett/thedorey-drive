@@ -1953,7 +1953,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     if (this.recorder.recording) {
       // Leaving the page mid-take still saves what was taken: the alternative is
       // throwing away a drive somebody was recording.
-      this.recorder.stop();
+      void this.recorder.stop();
       this.stopRecordClock();
     }
     this.multiplayer.leave();
@@ -2018,9 +2018,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
    */
   toggleRecording(): void {
     if (this.recording()) {
-      const name = this.recorder.stop();
-      this.stopRecordClock();
-      this.message.set(name ? `Recording saved as ${name}.` : 'Recording stopped.');
+      this.stopRecording();
       return;
     }
     const canvas = this.cityMap?.getCanvas();
@@ -2041,6 +2039,29 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         this.toggleRecording();
       }
     }, 500);
+  }
+
+  /**
+   * Stop the take and report what actually happened.
+   *
+   * The recorder answers on its own `stop` event, and the answer can be "no
+   * frames": a browser that will not encode the canvas hands over a zero-byte
+   * chunk and no file. Saying "saved as …" over an empty take is the one lie a
+   * record button must not tell, so the sentence follows the promise.
+   */
+  private stopRecording(): void {
+    const saving = this.recorder.stop();
+    this.stopRecordClock();
+    void saving.then((name) => {
+      if (!this.alive) {
+        return;
+      }
+      this.message.set(
+        name
+          ? `Recording saved as ${name}.`
+          : 'Nothing was recorded — this browser handed the page no frames.',
+      );
+    });
   }
 
   private stopRecordClock(): void {
