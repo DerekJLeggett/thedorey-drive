@@ -9,10 +9,10 @@
  *
  * Speech never leaves the tab. In a browser, the microphone is captured here
  * and transcribed by Whisper running in the page through Transformers.js
- * (WebGPU when the browser offers it, WASM otherwise); the answer is spoken by
- * an on-device OS voice. The models are fetched once and cached by the browser.
- * Inside the desktop shell, the microphone and speaker belong to the app: its
- * whisper install transcribes the same 16 kHz PCM, and its TTS speaks.
+ * (WASM, threaded when the page is cross-origin isolated); the answer is spoken
+ * by an on-device OS voice. The models are fetched once and cached by the
+ * browser. Inside the desktop shell, the microphone and speaker belong to the
+ * app: its whisper install transcribes the same 16 kHz PCM, and its TTS speaks.
  *
  * Hands-free differs by home for the same reason. The app already runs a
  * "Hey Dorey" wake-word loop in its global assistant, which routes battle
@@ -44,7 +44,10 @@ const QUESTION_MS = 6_000;
 /** The shell's whisper and the local model both want 16 kHz mono. */
 const SAMPLE_RATE = 16_000;
 /** The small English Whisper; about 40 MB once, then cached. */
-const MODEL = 'onnx-community/whisper-tiny.en';
+// The onnx-community export's decoder graph is rejected by ORT-web (a
+// subgraph returns the outer-scope "logits" directly), so use the export the
+// browser Whisper demo ships with.
+const MODEL = 'Xenova/whisper-tiny.en';
 /** Two alerts closer than this are one event to a driver. */
 const ALERT_GAP_MS = 4_000;
 /** How long a bare "Hey Dorey" keeps the next utterance a command. */
@@ -316,28 +319,36 @@ export class BattleVoiceService {
    *
    * The model weights come from the Hugging Face Hub on first use and are
    * cached by the browser; the audio itself is only ever in this page's memory.
-   * WebGPU is used when the browser offers it, otherwise single-threaded WASM
-   * (the page does not send the cross-origin-isolation headers that threaded
-   * WASM would need).
    */
   private ensureTranscriber(): Promise<LocalAsr> {
     if (!this.localAsr) {
       this.localAsr = (async () => {
         const mod = await import('@huggingface/transformers');
         mod.env.allowLocalModels = false;
-        const webgpu = typeof navigator !== 'undefined' && 'gpu' in navigator;
-        const asr = await mod.pipeline('automatic-speech-recognition', MODEL, {
-          device: webgpu ? 'webgpu' : 'wasm',
-          dtype: webgpu ? 'fp16' : 'q8',
-          progress_callback: (event: { status?: string; progress?: number }) => {
-            if (event?.status === 'progress' && typeof event.progress === 'number') {
-              this.modelProgress.set(Math.round(event.progress));
-            } else if (event?.status === 'ready') {
-              this.modelProgress.set(null);
-            }
-          },
-        });
-        return asr as unknown as LocalAsr;
+        const progress = (event: { status?: string; progress?: number }): void => {
+          if (event?.status === 'progress' && typeof event.progress === 'number') {
+            this.modelProgress.set(Math.round(event.progress));
+          } else if (event?.status === 'ready') {
+            this.modelProgress.set(null);
+          }
+        };
+        // This export has no fp16 weights, so WASM q8 is the only build.
+        const attempts: Array<{ device: 'wasm'; dtype: 'q8' }> = [
+          { device: 'wasm', dtype: 'q8' },
+        ];
+        let lastError: unknown = null;
+        for (const attempt of attempts) {
+          try {
+            const asr = await mod.pipeline('automatic-speech-recognition', MODEL, {
+              ...attempt,
+              progress_callback: progress,
+            });
+            return asr as unknown as LocalAsr;
+          } catch (error) {
+            lastError = error;
+          }
+        }
+        throw lastError ?? new Error('no speech model could be loaded');
       })().catch((error) => {
         this.localAsr = null;
         this.modelProgress.set(null);
@@ -377,6 +388,7 @@ export class BattleVoiceService {
       }
     } catch (error) {
       this.transcribing.set(false);
+      console.error('Battle voice model:', error);
       const reason = (error instanceof Error ? error.message : String(error ?? ''))
         .replace(/\s+/g, ' ')
         .trim()

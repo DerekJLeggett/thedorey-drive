@@ -161,9 +161,10 @@ so it cannot disagree with the scoreboard, and it costs no model turn.
 
 Speech stays on the user's machine. A browser records a six-second clip and
 transcribes it with Whisper running in the page (`@huggingface/transformers`,
-WebGPU when the browser offers it and WASM otherwise). The first question
-downloads about 40 MB of model into the browser's cache; the audio is never
-uploaded. The answer is spoken by an on-device OS voice — `speechSynthesis`
+WASM; the host sends `Cross-Origin-Opener-Policy: same-origin` and
+`Cross-Origin-Embedder-Policy: require-corp` so it runs threaded). The first
+question downloads about 40 MB of model into the browser's cache; the audio is
+never uploaded. The answer is spoken by an on-device OS voice — `speechSynthesis`
 restricted to `localService` voices where one exists. The desktop app uses the
 shell's own whisper install and TTS instead, and a battle question said to the
 global "Hey Dorey" assistant is routed into the page.
@@ -175,6 +176,14 @@ energy VAD cuts utterances out of the microphone stream and the same in-page
 Whisper hears them, but nothing is answered unless "Hey Dorey" was said (or a
 follow-up came within twenty seconds). It is off by default and stops when the
 tab is hidden.
+
+Measured 2026-12-07 in Chromium on one machine, with a synthetic microphone and
+a seeded room: the first spoken question took **20.5 s** end to end, including
+the model download; once cached it took **9.4 s**, of which **6 s** is the fixed
+recording, so the model itself accounts for about 3.4 s. The model export is
+`Xenova/whisper-tiny.en`, not the `onnx-community` one: ORT-web rejects that
+export's decoder graph ("Subgraph output (logits) is an outer scope value being
+returned directly"), and its q8 weights trip a separate Transformers.js v4 bug.
 
 ### Who played, and for how long
 
