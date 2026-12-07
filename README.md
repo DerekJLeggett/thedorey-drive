@@ -10,6 +10,7 @@ Two projects, because the page and the server that feeds it are different jobs:
 | --- | --- |
 | `drive/` | the Angular page. Its `src/app/**` is **vendored** from the app — copied, never edited here |
 | `host/` | a dependency-free Node server: the built page, `/config.js`, and a brand-favicon proxy |
+| `deploy/` | the service definitions `deploy.mjs` installs — a systemd unit and a Caddyfile |
 
 ## Building the page
 
@@ -247,6 +248,47 @@ Open only 80 and 443 in the instance's firewall; nothing needs 8090. `docker
 compose up -d` without `--build` reuses the image already on the box, which is
 the way to avoid an Angular build on a 512 MB–1 GB instance — build it in CI or
 somewhere roomier and pull it first.
+
+### Deploying it to a box of your own
+
+`node deploy.mjs` builds the page here, ships `host/`, the build and `deploy/`
+over ssh, installs the unit, restarts it, and only reports success after it has
+checked the deployed host against its own contract: `/health`, `/config.js`, the
+lobby, the page and its worker, a 404, and the malformed request line that once
+killed the process. Nothing is built on the box, which is the point on a
+512 MB–1 GB instance.
+
+```bash
+SITE_ADDRESS=drive.example.com node deploy.mjs
+```
+
+The defaults are the Lightsail box this was written on (`DEPLOY_HOST`, default
+`44.236.92.101`; `DEPLOY_USER=admin`; the Lightsail key in `~/.ssh`), and
+`DEPLOY_KEY`, `DEPLOY_PORT` and `DEPLOY_ROOT` override them. `SKIP_BUILD=1`
+ships the build already in `drive/dist`, and `DEPLOY_DRY=1` prints every command
+and runs none. A fresh Debian-ish box needs only `ssh`, `curl`, `tar`, `xz` and
+passwordless sudo: Node is installed there from the official tarball, with its
+published checksum, when it is missing.
+
+With `SITE_ADDRESS` naming a host that resolves to the box, Caddy is installed
+and given a certificate over HTTP-01 on :80, and the node host moves to
+`127.0.0.1:8090` behind it — which is what makes `/config.js` hand the page
+`wss://` instead of a scheme a browser refuses on an https page. `www.` of that
+name joins the certificate and redirects to it whenever it resolves to the same
+box, because a certificate for the apex alone leaves `https://www.…` refusing
+to connect while `http://www.…` still answers. Without `SITE_ADDRESS` the host
+binds `0.0.0.0:80` and serves plain http, and Caddy is stopped so it can. Either
+way the instance's firewall must allow 80; allow 443 too, or nobody can reach
+the certificate.
+
+`/etc/drive/drive.env` holds `HOST` and `PORT` — the two lines the script owns
+and leaves alone on every later deploy — and is where a key turns the traffic
+feed on without editing the unit:
+
+```bash
+echo 'AZ511_API_KEY=…' | sudo tee -a /etc/drive/drive.env
+sudo systemctl restart drive
+```
 
 ## Serving traffic from your own proxy instead
 
