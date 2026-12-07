@@ -307,6 +307,22 @@ the page and host tests pass. It needs `DEPLOY_SSH_KEY` as a repository secret
 job reports a notice and skips, because not being able to deploy is not a
 failed test.
 
+Set them once, under **Settings → Secrets and variables → Actions** (a private
+repository's runs are not readable without a token, so the skip is silent from
+the outside):
+
+```bash
+gh secret set DEPLOY_SSH_KEY < ~/.ssh/LightsailDefaultKey-us-west-2.pem
+gh variable set DEPLOY_HOST --body 44.236.92.101
+gh variable set DEPLOY_USER --body admin
+gh variable set SITE_ADDRESS --body thedorey.com
+```
+
+The secret is the key itself, not a path: the job writes it to a 0600 file and
+sets `DEPLOY_KEY` to that file. `DEPLOY_HOST` and `DEPLOY_USER` already default
+to the values above in the workflow; `SITE_ADDRESS` has no default, and without
+it a CI deploy installs the host on plain http and leaves Caddy stopped.
+
 ## Serving traffic from your own proxy instead
 
 Traffic is built in when `AZ511_API_KEY` is set. An organisation that already
