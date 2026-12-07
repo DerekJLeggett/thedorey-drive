@@ -151,6 +151,31 @@ player count and given its own boss bar across the stage — a solo room reads
 line. A page that does not know the id still draws the row as a flier, which is
 why the row is the wire and the bird is the drawing.
 
+### Talking to the battle
+
+In a room the page answers questions about the fight by voice. Press **V** (or
+**🎙 Voice** beside Stop) and ask "how much paint have I got", "who's winning",
+"who's near me", "who hit me", "is the phoenix up" or "players". The answer is
+arithmetic over the room's own snapshot — paint, points, positions and splats —
+so it cannot disagree with the scoreboard, and it costs no model turn.
+
+Speech stays on the user's machine. A browser records a six-second clip and
+transcribes it with Whisper running in the page (`@huggingface/transformers`,
+WebGPU when the browser offers it and WASM otherwise). The first question
+downloads about 40 MB of model into the browser's cache; the audio is never
+uploaded. The answer is spoken by an on-device OS voice — `speechSynthesis`
+restricted to `localService` voices where one exists. The desktop app uses the
+shell's own whisper install and TTS instead, and a battle question said to the
+global "Hey Dorey" assistant is routed into the page.
+
+Alerts are spoken too: being tagged ("Tagged by X. 66 paint left."), being
+wrecked, and the phoenix rising or falling. **🔇** mutes them, and the choice
+survives a reload. On the hosted page **👂 Wake** opens a hands-free loop: an
+energy VAD cuts utterances out of the microphone stream and the same in-page
+Whisper hears them, but nothing is answered unless "Hey Dorey" was said (or a
+follow-up came within twenty seconds). It is off by default and stops when the
+tab is hidden.
+
 ### Who played, and for how long
 
 The room is the only authority, and that is the anti-cheat story: a page sends

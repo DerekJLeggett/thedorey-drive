@@ -141,6 +141,21 @@ export function bearingBetween(
   return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
 }
 
+/** The callout when another car's paint lands on this one. */
+export function taggedAlert(shooter: string, health: number): string {
+  const paint = Math.max(0, Math.round(Number.isFinite(health) ? health : 0));
+  return paint <= 0
+    ? `You are wrecked by ${shooter}.`
+    : `Tagged by ${shooter}. ${paint} paint left.`;
+}
+
+/** The callout for the room's boss rising or falling. */
+export function phoenixAlert(aloft: boolean): string {
+  return aloft
+    ? 'The phoenix is aloft. Every hit it lands costs you a point.'
+    : 'The phoenix is down.';
+}
+
 /** Metres as a driver would say them: close things in metres, far things in miles. */
 export function distanceText(metres: number): string {
   if (!Number.isFinite(metres) || metres < 0) {

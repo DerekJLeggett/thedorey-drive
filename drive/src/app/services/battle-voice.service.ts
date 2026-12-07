@@ -1,5 +1,5 @@
 /**
- * The drive's spoken battle assistant.
+ * The drive's spoken battle assistant, running on the user's own machine.
  *
  * A driver can press Voice (or V) and ask about the fight without looking away
  * from the road: "how much paint have I got", "who's near me", "who hit me",
@@ -7,16 +7,18 @@
  * (`battle-voice.util`), so it costs no model turn and cannot invent a fact the
  * scoreboard disagrees with.
  *
- * Listening has two arms, because the page has two homes. In a plain browser
- * the Web Speech API hears one utterance (Chrome/Edge; the hosted page is
- * HTTPS). Inside the desktop shell there is no speech service in WebKitGTK, so
- * the microphone is captured here and the shell's own whisper install
- * transcribes it — the same path the app's global assistant uses.
+ * Speech never leaves the tab. In a browser, the microphone is captured here
+ * and transcribed by Whisper running in the page through Transformers.js
+ * (WebGPU when the browser offers it, WASM otherwise); the answer is spoken by
+ * an on-device OS voice. The models are fetched once and cached by the browser.
+ * Inside the desktop shell, the microphone and speaker belong to the app: its
+ * whisper install transcribes the same 16 kHz PCM, and its TTS speaks.
  *
- * Speaking is the mirror: the shell's TTS on the box, `speechSynthesis` in a
- * browser. Alerts are pushed by the room's splats, not polled: being tagged,
- * being wrecked and the phoenix rising are exactly the moments a driver would
- * otherwise learn from a glance at the corner of the screen.
+ * Hands-free differs by home for the same reason. The app already runs a
+ * "Hey Dorey" wake-word loop in its global assistant, which routes battle
+ * questions into this page; the hosted page runs its own local loop — an
+ * energy VAD cuts utterances out of the mic stream and the same on-device
+ * Whisper hears them.
  */
 import { Injectable, effect, inject, signal } from '@angular/core';
 
@@ -27,16 +29,22 @@ import {
   battleAnswer,
   battleName,
   parseBattleIntent,
+  phoenixAlert,
+  taggedAlert,
 } from './battle-voice.util';
 import type { BattleState } from './battle-voice.util';
 import { isSleepPhrase, stripWakePhrase, wakeGreeting } from './voice-wake';
+import { EnergyVad } from './voice-vad';
+import type { Utterance } from './voice-vad';
 
 /** Alerts are on unless this is '0'; the choice is per browser, like the drive's own. */
 const MUTED_KEY = 'thedorey.drive.battle.voice';
-/** A question clip is this long; the shell transcribes fixed-length PCM. */
+/** A question clip is this long; the local model transcribes fixed audio well. */
 const QUESTION_MS = 6_000;
-/** The shell's whisper wants 16 kHz mono. */
-const SHELL_SAMPLE_RATE = 16_000;
+/** The shell's whisper and the local model both want 16 kHz mono. */
+const SAMPLE_RATE = 16_000;
+/** The small English Whisper; about 40 MB once, then cached. */
+const MODEL = 'onnx-community/whisper-tiny.en';
 /** Two alerts closer than this are one event to a driver. */
 const ALERT_GAP_MS = 4_000;
 /** How long a bare "Hey Dorey" keeps the next utterance a command. */
@@ -44,30 +52,19 @@ const AWAKE_WINDOW_MS = 20_000;
 /** A spoken answer can be at most this long, and still be fresh in the air. */
 const ECHO_TAIL_MS = 12_000;
 
-interface RecognitionResult {
-  0?: { transcript?: string };
-  isFinal?: boolean;
-}
+type LocalAsrOutput = { text?: string } | Array<{ text?: string }>;
+type LocalAsr = (
+  audio: Float32Array,
+  options?: Record<string, unknown>,
+) => Promise<LocalAsrOutput>;
 
-interface RecognitionEvent {
-  resultIndex: number;
-  results: { length: number; [index: number]: RecognitionResult | undefined };
+interface QuestionClip {
+  /** 16-bit little-endian mono PCM, for the shell's transcribe command. */
+  pcm: string;
+  /** The same audio as samples, for the in-page model. */
+  samples: Float32Array;
+  rate: number;
 }
-
-interface RecognitionLike {
-  lang: string;
-  continuous: boolean;
-  interimResults: boolean;
-  maxAlternatives: number;
-  onresult: ((event: RecognitionEvent) => void) | null;
-  onerror: ((event: { error?: string }) => void) | null;
-  onend: (() => void) | null;
-  start(): void;
-  stop(): void;
-  abort(): void;
-}
-
-type RecognitionCtor = new () => RecognitionLike;
 
 function readMuted(): boolean {
   try {
@@ -75,17 +72,6 @@ function readMuted(): boolean {
   } catch {
     return false;
   }
-}
-
-function recognitionCtor(): RecognitionCtor | null {
-  if (typeof window === 'undefined') {
-    return null;
-  }
-  const scope = window as unknown as {
-    SpeechRecognition?: RecognitionCtor;
-    webkitSpeechRecognition?: RecognitionCtor;
-  };
-  return scope.SpeechRecognition ?? scope.webkitSpeechRecognition ?? null;
 }
 
 function audioContextCtor(): typeof AudioContext | null {
@@ -108,7 +94,7 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-/** Linear resample; whisper only needs 16 kHz of a 44.1/48 kHz capture. */
+/** Linear resample; the models only take 16 kHz of a 44.1/48 kHz capture. */
 function resample(input: Float32Array, from: number, to: number): Float32Array {
   if (from === to || !input.length) {
     return input;
@@ -136,6 +122,17 @@ function pcm16Base64(samples: Float32Array): string {
   return toBase64(new Uint8Array(pcm.buffer));
 }
 
+function mergeChunks(chunks: Float32Array[]): Float32Array {
+  const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const merged = new Float32Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return merged;
+}
+
 @Injectable({ providedIn: 'root' })
 export class BattleVoiceService {
   private readonly multiplayer = inject(MultiplayerService);
@@ -145,9 +142,11 @@ export class BattleVoiceService {
     typeof navigator !== 'undefined' && !!navigator.mediaDevices?.getUserMedia;
 
   /** Whether a question can be heard here at all. */
-  readonly canAsk = signal(this.desktop ? this.micAvailable : recognitionCtor() !== null);
+  readonly canAsk = signal(this.micAvailable);
   readonly listening = signal(false);
   readonly transcribing = signal(false);
+  /** 0..100 while the on-device model downloads; null when it is not. */
+  readonly modelProgress = signal<number | null>(null);
   readonly lastHeard = signal('');
   readonly lastAnswer = signal('');
   readonly alertsMuted = signal(readMuted());
@@ -157,28 +156,35 @@ export class BattleVoiceService {
    * questions are routed into this page (see `voice-battle-question`).
    */
   readonly handsFree = signal(false);
-  readonly canListen = signal(!this.desktop && recognitionCtor() !== null);
+  readonly canListen = signal(!this.desktop && this.micAvailable);
 
-  private handsFreeRecognition: RecognitionLike | null = null;
-  private handsFreeTimer: ReturnType<typeof setTimeout> | null = null;
-  private awakeUntilMs = 0;
-  private handsFreeFailures = 0;
-  private lastSpokeAtMs = 0;
-
-  private recognition: RecognitionLike | null = null;
-  private stopTimer: ReturnType<typeof setTimeout> | null = null;
+  private localAsr: Promise<LocalAsr> | null = null;
   private lastAnswerText = '';
   private lastAlertAtMs = 0;
+  private lastSpokeAtMs = 0;
   private seeded = false;
   private lastSplatId = 0;
   private phoenixWasAloft = false;
 
+  private handsFreeStream: MediaStream | null = null;
+  private handsFreeContext: AudioContext | null = null;
+  private handsFreeProcessor: ScriptProcessorNode | null = null;
+  private handsFreeSink: GainNode | null = null;
+  private handsFreeVad: EnergyVad | null = null;
+  private handsFreeBusy = false;
+
   constructor() {
     // The desktop shell's global assistant hears "Hey Dorey" with its own
-    // whisper loop and dispatches the words it stripped here. That is the only
-    // wake word the app needs; the hosted page runs its own loop below.
+    // whisper loop and dispatches the words it stripped here.
     if (typeof window !== 'undefined') {
       window.addEventListener('voice-battle-question', this.onGlobalQuestion);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') {
+          this.stopHandsFree();
+        }
+      });
     }
 
     // The room's splats are the whole alert story: a fresh hit on THIS car is
@@ -211,11 +217,8 @@ export class BattleVoiceService {
         );
         const tagged = fresh.filter((splat) => splat.victim === selfId).pop();
         if (tagged) {
-          const health = Math.max(0, Math.round(self?.health ?? 0));
           this.announce(
-            health <= 0
-              ? `You are wrecked by ${this.nameOf(tagged.shooter)}.`
-              : `Tagged by ${this.nameOf(tagged.shooter)}. ${health} paint left.`,
+            taggedAlert(this.nameOf(tagged.shooter), Math.max(0, Math.round(self?.health ?? 0))),
           );
         }
       }
@@ -223,11 +226,7 @@ export class BattleVoiceService {
       const aloft = players.some((player) => player.id === PHOENIX_ROOM_ID);
       if (aloft !== this.phoenixWasAloft) {
         this.phoenixWasAloft = aloft;
-        this.announce(
-          aloft
-            ? 'The phoenix is aloft. Every hit it lands costs you a point.'
-            : 'The phoenix is down.',
-        );
+        this.announce(phoenixAlert(aloft));
       }
     });
   }
@@ -245,7 +244,7 @@ export class BattleVoiceService {
       await this.askTheShell();
       return;
     }
-    this.askTheBrowser();
+    await this.askLocally();
   }
 
   /** Alerts on/off, spoken so a press confirms itself. */
@@ -253,22 +252,19 @@ export class BattleVoiceService {
     this.setMuted(!this.alertsMuted());
   }
 
-  /** The hosted page's "Hey Dorey" loop, on demand and never by default. */
-  toggleHandsFree(): void {
+  /** The hosted page's local "Hey Dorey" loop, on demand and never by default. */
+  async toggleHandsFree(): Promise<void> {
     if (this.handsFree()) {
       this.stopHandsFree('Hands-free off.');
       return;
     }
-    const Ctor = recognitionCtor();
-    if (!Ctor) {
-      this.speakAnswer('This browser cannot listen for “Hey Dorey”. Chrome or Edge can.');
+    if (this.desktop) {
+      this.speakAnswer(
+        'Say “Hey Dorey” to the app’s own assistant, then your battle question.',
+      );
       return;
     }
-    this.handsFreeFailures = 0;
-    this.awakeUntilMs = 0;
-    this.handsFree.set(true);
-    this.startHandsFree(Ctor);
-    this.speakAnswer('Hands-free on. Say “Hey Dorey”, then your question.');
+    await this.startHandsFree();
   }
 
   speak(text: string): void {
@@ -283,6 +279,14 @@ export class BattleVoiceService {
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = 'en-US';
     utterance.rate = 1.05;
+    // Prefer a voice the OS owns: Chrome's "Google" voices are network-backed,
+    // and a battle callout must not need the cloud to be heard.
+    const local = speechSynthesis
+      .getVoices()
+      .find((voice) => voice.localService && voice.lang.toLowerCase().startsWith('en'));
+    if (local) {
+      utterance.voice = local;
+    }
     speechSynthesis.cancel();
     speechSynthesis.speak(utterance);
   }
@@ -307,219 +311,82 @@ export class BattleVoiceService {
     this.speakAnswer(muted ? 'Alerts off.' : 'Alerts on.');
   }
 
-  private startHandsFree(Ctor: RecognitionCtor): void {
-    if (!this.handsFree()) {
-      return;
-    }
-    const recognition = new Ctor();
-    this.handsFreeRecognition = recognition;
-    recognition.lang = 'en-US';
-    recognition.continuous = true;
-    recognition.interimResults = false;
-    recognition.maxAlternatives = 1;
-
-    recognition.onresult = (event) => {
-      this.handsFreeFailures = 0;
-      for (let index = event.resultIndex; index < event.results.length; index += 1) {
-        const result = event.results[index];
-        if (!result?.isFinal) {
-          continue;
-        }
-        const heard = (result[0]?.transcript ?? '').trim();
-        if (heard) {
-          this.routeWakeWord(heard);
-        }
-      }
-    };
-    recognition.onerror = (event) => {
-      const code = event?.error ?? 'unknown';
-      if (code === 'not-allowed' || code === 'service-not-allowed' || code === 'audio-capture') {
-        this.handsFree.set(false);
-        this.handsFreeRecognition = null;
-        this.speakAnswer(
-          code === 'audio-capture'
-            ? 'No microphone was found, so hands-free is off.'
-            : 'The microphone is blocked, so hands-free is off.',
-        );
-        return;
-      }
-      if (code !== 'no-speech') {
-        this.handsFreeFailures += 1;
-      }
-    };
-    recognition.onend = () => {
-      if (this.handsFreeRecognition !== recognition) {
-        return;
-      }
-      this.handsFreeRecognition = null;
-      if (!this.handsFree()) {
-        return;
-      }
-      const delay = Math.min(500 * 2 ** this.handsFreeFailures, 8_000);
-      this.handsFreeTimer = setTimeout(() => this.startHandsFree(Ctor), delay);
-    };
-
-    try {
-      recognition.start();
-    } catch {
-      this.handsFreeRecognition = null;
-      this.handsFreeFailures += 1;
-      this.handsFreeTimer = setTimeout(() => this.startHandsFree(Ctor), 2_000);
-    }
-  }
-
-  private stopHandsFree(message?: string): void {
-    const wasOn = this.handsFree();
-    this.handsFree.set(false);
-    this.awakeUntilMs = 0;
-    if (this.handsFreeTimer) {
-      clearTimeout(this.handsFreeTimer);
-      this.handsFreeTimer = null;
-    }
-    const recognition = this.handsFreeRecognition;
-    this.handsFreeRecognition = null;
-    try {
-      recognition?.abort();
-    } catch {
-      // Already stopped.
-    }
-    if (message && wasOn) {
-      this.speakAnswer(message);
-    }
-  }
-
   /**
-   * The wake gate, as the hosted page hears it: the phrase must be said, or the
-   * window it opened must still be warm, for a question to be answered.
-   */
-  private routeWakeWord(text: string): void {
-    if (this.echoesAnswer(text)) {
-      return;
-    }
-    const now = Date.now();
-    const match = stripWakePhrase(text);
-    if (match.woken) {
-      this.awakeUntilMs = now + AWAKE_WINDOW_MS;
-      if (match.rest) {
-        this.handle(match.rest);
-      } else {
-        this.speakAnswer(wakeGreeting(''));
-      }
-      return;
-    }
-    if (this.awakeUntilMs <= now) {
-      return;
-    }
-    if (isSleepPhrase(text)) {
-      this.awakeUntilMs = 0;
-      this.speakAnswer('Sleeping. Say “Hey Dorey” to wake me.');
-      return;
-    }
-    this.awakeUntilMs = now + AWAKE_WINDOW_MS;
-    this.handle(text);
-  }
-
-  /** The global assistant's routed battle question (desktop hands-free). */
-  private readonly onGlobalQuestion = (event: Event): void => {
-    const heard = (event as CustomEvent<{ transcript?: string }>).detail?.transcript ?? '';
-    if (!heard || this.echoesAnswer(heard)) {
-      return;
-    }
-    this.handle(heard);
-  };
-
-  /**
-   * Is this transcript just the answer still in the air?
+   * The in-page Whisper, loaded once and kept for the life of the tab.
    *
-   * An always-on microphone hears the speaker, and an answer that names the
-   * phoenix would otherwise ask about it again for ever. A generous tail plus
-   * the words themselves: a real follow-up seconds later is still answered.
+   * The model weights come from the Hugging Face Hub on first use and are
+   * cached by the browser; the audio itself is only ever in this page's memory.
+   * WebGPU is used when the browser offers it, otherwise single-threaded WASM
+   * (the page does not send the cross-origin-isolation headers that threaded
+   * WASM would need).
    */
-  private echoesAnswer(heard: string): boolean {
-    if (Date.now() - this.lastSpokeAtMs > ECHO_TAIL_MS) {
-      return false;
+  private ensureTranscriber(): Promise<LocalAsr> {
+    if (!this.localAsr) {
+      this.localAsr = (async () => {
+        const mod = await import('@huggingface/transformers');
+        mod.env.allowLocalModels = false;
+        const webgpu = typeof navigator !== 'undefined' && 'gpu' in navigator;
+        const asr = await mod.pipeline('automatic-speech-recognition', MODEL, {
+          device: webgpu ? 'webgpu' : 'wasm',
+          dtype: webgpu ? 'fp16' : 'q8',
+          progress_callback: (event: { status?: string; progress?: number }) => {
+            if (event?.status === 'progress' && typeof event.progress === 'number') {
+              this.modelProgress.set(Math.round(event.progress));
+            } else if (event?.status === 'ready') {
+              this.modelProgress.set(null);
+            }
+          },
+        });
+        return asr as unknown as LocalAsr;
+      })().catch((error) => {
+        this.localAsr = null;
+        this.modelProgress.set(null);
+        throw error;
+      });
     }
-    const clean = (text: string): string =>
-      text
-        .toLowerCase()
-        .replace(/[^a-z0-9 ]+/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-    const said = clean(heard);
-    const answer = clean(this.lastAnswerText);
-    return said.length > 6 && answer.includes(said);
+    return this.localAsr;
   }
 
-  private askTheBrowser(): void {
-    const Ctor = recognitionCtor();
-    if (!Ctor) {
-      this.speakAnswer(
-        'This browser cannot hear questions — Chrome or Edge can. The alerts still speak.',
-      );
+  private async transcribe(samples: Float32Array): Promise<string> {
+    const asr = await this.ensureTranscriber();
+    const output = await asr(samples, { sampling_rate: SAMPLE_RATE });
+    const text = Array.isArray(output) ? (output[0]?.text ?? '') : (output?.text ?? '');
+    return text.trim();
+  }
+
+  private async askLocally(): Promise<void> {
+    this.listening.set(true);
+    const clip = await this.recordQuestion();
+    this.listening.set(false);
+    if (!clip) {
+      this.speakAnswer('I could not open the microphone.');
       return;
     }
-    const recognition = new Ctor();
-    this.recognition = recognition;
-    recognition.lang = 'en-US';
-    recognition.continuous = false;
-    recognition.interimResults = false;
-    recognition.maxAlternatives = 1;
-
-    let settled = false;
-    const finish = (): void => {
-      if (settled) {
-        return;
+    this.transcribing.set(true);
+    try {
+      // A first press pays the model download; say so on screen, not aloud.
+      if (!this.localAsr) {
+        this.lastAnswer.set('Loading the on-device voice model (about 40 MB, once)…');
       }
-      settled = true;
-      if (this.stopTimer) {
-        clearTimeout(this.stopTimer);
-        this.stopTimer = null;
-      }
-      this.listening.set(false);
-      if (this.recognition === recognition) {
-        this.recognition = null;
-      }
-    };
-
-    recognition.onresult = (event) => {
-      const result = event.results[event.resultIndex] ?? event.results[0];
-      const heard = (result?.[0]?.transcript ?? '').trim();
-      finish();
+      const heard = await this.transcribe(clip.samples);
+      this.transcribing.set(false);
       if (heard) {
         this.handle(heard);
       } else {
-        this.speakAnswer('I did not catch that.');
+        this.speakAnswer('I heard nothing. Press Voice and speak.');
       }
-    };
-    recognition.onerror = (event) => {
-      finish();
-      const code = event?.error ?? 'unknown';
+    } catch (error) {
+      this.transcribing.set(false);
+      const reason = (error instanceof Error ? error.message : String(error ?? ''))
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 90);
       this.speakAnswer(
-        code === 'not-allowed' || code === 'service-not-allowed'
-          ? 'The microphone is blocked. Allow it, then press Voice again.'
-          : code === 'no-speech'
-            ? 'I did not hear a question.'
-            : `The microphone failed (${code}).`,
+        reason
+          ? `The on-device model could not run — ${reason}.`
+          : 'The on-device model could not run in this browser.',
       );
-    };
-    recognition.onend = () => finish();
-
-    this.listening.set(true);
-    try {
-      recognition.start();
-    } catch {
-      finish();
-      this.speakAnswer('The microphone did not start.');
-      return;
     }
-    this.stopTimer = setTimeout(() => {
-      try {
-        recognition.stop();
-      } catch {
-        // Already stopped: finish() below is what matters.
-      }
-      finish();
-    }, 8_000);
   }
 
   private async askTheShell(): Promise<void> {
@@ -553,8 +420,8 @@ export class BattleVoiceService {
     }
   }
 
-  /** Record a fixed-length question and return it as 16 kHz PCM. */
-  private async recordQuestion(): Promise<{ pcm: string; rate: number } | null> {
+  /** Record a fixed-length question and return it as 16 kHz PCM and samples. */
+  private async recordQuestion(): Promise<QuestionClip | null> {
     const Ctor = audioContextCtor();
     if (!this.micAvailable || !Ctor) {
       return null;
@@ -592,17 +459,8 @@ export class BattleVoiceService {
       if (!chunks.length) {
         return null;
       }
-      const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
-      const merged = new Float32Array(total);
-      let offset = 0;
-      for (const chunk of chunks) {
-        merged.set(chunk, offset);
-        offset += chunk.length;
-      }
-      return {
-        pcm: pcm16Base64(resample(merged, rate, SHELL_SAMPLE_RATE)),
-        rate: SHELL_SAMPLE_RATE,
-      };
+      const samples = resample(mergeChunks(chunks), rate, SAMPLE_RATE);
+      return { pcm: pcm16Base64(samples), samples, rate: SAMPLE_RATE };
     } catch {
       return null;
     } finally {
@@ -620,9 +478,160 @@ export class BattleVoiceService {
     }
   }
 
+  /**
+   * The local hands-free loop: capture, cut utterances with the energy VAD,
+   * and send each one through the same in-page Whisper. The wake phrase still
+   * gates the answer, so the microphone hearing the engine does nothing.
+   */
+  private async startHandsFree(): Promise<void> {
+    const Ctor = audioContextCtor();
+    if (!Ctor || !this.micAvailable) {
+      this.speakAnswer('No microphone is available, so hands-free is off.');
+      return;
+    }
+    this.handsFree.set(true);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const context = new Ctor();
+      await context.resume();
+      const source = context.createMediaStreamSource(stream);
+      const processor = context.createScriptProcessor(4096, 1, 1);
+      const sink = context.createGain();
+      sink.gain.value = 0;
+      const vad = new EnergyVad({ maxMs: 10_000 });
+
+      processor.onaudioprocess = (event) => {
+        if (this.handsFreeBusy || !this.handsFree()) {
+          return;
+        }
+        const chunk = new Float32Array(event.inputBuffer.getChannelData(0));
+        const utterance = vad.push(chunk, performance.now());
+        if (utterance) {
+          void this.hearLocally(utterance, context.sampleRate);
+        }
+      };
+      source.connect(processor);
+      processor.connect(sink);
+      sink.connect(context.destination);
+
+      this.handsFreeStream = stream;
+      this.handsFreeContext = context;
+      this.handsFreeProcessor = processor;
+      this.handsFreeSink = sink;
+      this.handsFreeVad = vad;
+      this.speakAnswer('Hands-free on. Say “Hey Dorey”, then your question.');
+    } catch {
+      this.stopHandsFree();
+      this.speakAnswer('The microphone could not be opened, so hands-free is off.');
+    }
+  }
+
+  private async hearLocally(utterance: Utterance, rate: number): Promise<void> {
+    if (this.handsFreeBusy) {
+      return;
+    }
+    this.handsFreeBusy = true;
+    this.transcribing.set(true);
+    try {
+      const samples = resample(mergeChunks(utterance.chunks), rate, SAMPLE_RATE);
+      if (samples.length < SAMPLE_RATE * 0.3) {
+        return;
+      }
+      const heard = await this.transcribe(samples);
+      this.transcribing.set(false);
+      if (heard) {
+        this.routeWakeWord(heard);
+      }
+    } catch (error) {
+      this.transcribing.set(false);
+      const reason = (error instanceof Error ? error.message : String(error ?? ''))
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 80);
+      this.stopHandsFree(
+        reason
+          ? `Hands-free stopped — ${reason}.`
+          : 'Hands-free stopped because the on-device model failed.',
+      );
+    } finally {
+      this.handsFreeBusy = false;
+    }
+  }
+
+  private stopHandsFree(message?: string): void {
+    const wasOn = this.handsFree();
+    this.handsFree.set(false);
+    this.handsFreeVad?.reset();
+    this.handsFreeVad = null;
+    try {
+      this.handsFreeProcessor?.disconnect();
+      this.handsFreeSink?.disconnect();
+      this.handsFreeStream?.getTracks().forEach((track) => track.stop());
+      if (this.handsFreeContext && this.handsFreeContext.state !== 'closed') {
+        void this.handsFreeContext.close();
+      }
+    } catch {
+      // Already torn down.
+    }
+    this.handsFreeProcessor = null;
+    this.handsFreeSink = null;
+    this.handsFreeStream = null;
+    this.handsFreeContext = null;
+    this.handsFreeBusy = false;
+    if (message && wasOn) {
+      this.speakAnswer(message);
+    }
+  }
+
+  /**
+   * The wake gate, as the hosted page hears it: the phrase must be said, or the
+   * window it opened must still be warm, for a question to be answered.
+   */
+  private routeWakeWord(text: string): void {
+    if (this.echoesAnswer(text)) {
+      return;
+    }
+    const now = Date.now();
+    const match = stripWakePhrase(text);
+    if (match.woken) {
+      this.awakeUntilMs = now + AWAKE_WINDOW_MS;
+      if (match.rest) {
+        this.handle(match.rest);
+      } else {
+        this.speakAnswer(wakeGreeting(''));
+      }
+      return;
+    }
+    if (this.awakeUntilMs <= now) {
+      return;
+    }
+    if (isSleepPhrase(text)) {
+      this.awakeUntilMs = 0;
+      this.speakAnswer('Sleeping. Say “Hey Dorey” to wake me.');
+      return;
+    }
+    this.awakeUntilMs = now + AWAKE_WINDOW_MS;
+    this.handle(text);
+  }
+
+  private awakeUntilMs = 0;
+
+  /** The global assistant's routed battle question (desktop hands-free). */
+  private readonly onGlobalQuestion = (event: Event): void => {
+    const heard = (event as CustomEvent<{ transcript?: string }>).detail?.transcript ?? '';
+    if (!heard || this.echoesAnswer(heard)) {
+      return;
+    }
+    this.handle(heard);
+  };
+
   private handle(heard: string): void {
     this.lastHeard.set(heard);
-    const intent = parseBattleIntent(heard);
+    // A spoken question may still carry its wake phrase ("hey dorey, how much
+    // paint"), and the parsers want the question, not the address.
+    const match = stripWakePhrase(heard);
+    const words = match.woken && match.rest ? match.rest : heard;
+    const intent = parseBattleIntent(words);
     if (intent === 'quiet') {
       this.setMuted(true);
       return;
@@ -660,6 +669,28 @@ export class BattleVoiceService {
     this.lastAnswerText = text;
     this.lastAnswer.set(text);
     this.speak(text);
+  }
+
+  /**
+   * Is this transcript just the answer still in the air?
+   *
+   * An always-on microphone hears the speaker, and an answer that names the
+   * phoenix would otherwise ask about it again for ever. A generous tail plus
+   * the words themselves: a real follow-up seconds later is still answered.
+   */
+  private echoesAnswer(heard: string): boolean {
+    if (Date.now() - this.lastSpokeAtMs > ECHO_TAIL_MS) {
+      return false;
+    }
+    const clean = (text: string): string =>
+      text
+        .toLowerCase()
+        .replace(/[^a-z0-9 ]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const said = clean(heard);
+    const answer = clean(this.lastAnswerText);
+    return said.length > 6 && answer.includes(said);
   }
 
   private nameOf(id: string): string {

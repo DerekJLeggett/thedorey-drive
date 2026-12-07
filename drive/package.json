@@ -13,6 +13,7 @@
     "@angular/core": "^21.2.23",
     "@angular/forms": "^21.2.23",
     "@angular/platform-browser": "^21.2.23",
+    "@huggingface/transformers": "^4.3.2",
     "@tauri-apps/api": "^2.11.1",
     "@tauri-apps/plugin-autostart": "^2.5.1",
     "@tauri-apps/plugin-dialog": "^2.7.3",
