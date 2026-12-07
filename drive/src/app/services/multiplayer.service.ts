@@ -562,7 +562,12 @@ export function roomPreviewLine(preview: RoomPreview | null): string {
     return '';
   }
   if (!preview.players.length) {
-    return 'The room is empty — you would be the first in.';
+    // A room keeps its street after the last player leaves; that room is still
+    // joinable, and saying "you would be the first in" over a working Join
+    // button would be a lie about the street.
+    return preview.route >= 2
+      ? 'The room is empty, but its street is already built — joining drives it.'
+      : 'The room is empty — you would be the first in.';
   }
   const drivers = preview.players
     .filter((player) => player.mode === 'drive')

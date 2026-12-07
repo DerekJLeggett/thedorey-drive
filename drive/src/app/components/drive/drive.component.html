@@ -145,6 +145,11 @@
         }
       </div>
       <p class="drive-hint">{{ place() }} · nearest road within 400 m</p>
+      @if (roamBusy() && roamWhy(); as why) {
+        <!-- Why this press is spending a map request — or not. "Building
+             route…" alone cannot tell a driver whether to wait or press again. -->
+        <p class="drive-hint drive-hint--why" id="drive-roam-why" role="status">{{ why }}</p>
+      }
 
       @if (sequence().length <= 1) {
         <ng-container *ngTemplateOutlet="overturePanel"></ng-container>
@@ -235,7 +240,7 @@
             ← Setup
           </button>
         }
-        @if (sequence().length && multiplayer.status() === 'off') {
+        @if (multiplayer.status() === 'off' && (sequence().length || roomHasRoute())) {
           <div class="drive-multiplayer-join">
             <!-- The choice is made HERE, before joining: a room is one mode, so
                  the room a person lands in is the one they asked for. -->
@@ -482,8 +487,12 @@
         }
 
         <!-- The roam's own sentence, over the stage: an immersive drive hides
-             the setup panel, and that is the one line a driver needs. -->
-        @if (roamLabel(); as roamNote) {
+             the setup panel, and that is the one line a driver needs. While a
+             retry is running, the SAME slot says why it is rebuilding rather
+             than leaving the previous sentence looking like the current one. -->
+        @if (stageRoamWhy(); as rebuildWhy) {
+          <p class="drive-stage__note" id="drive-roam-note" role="status">{{ rebuildWhy }}</p>
+        } @else if (roamLabel(); as roamNote) {
           <p class="drive-stage__note" id="drive-roam-note">{{ roamNote }}</p>
         }
 

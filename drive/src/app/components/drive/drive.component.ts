@@ -129,11 +129,12 @@ import {
   policeAlert,
   speedLimitMph,
   overheadLegend,
+  parseDriveCorner,
   parseSavedRoads,
+  DRIVE_CORNER_KEY,
   ROAM_SAVES_KEY,
   saveRoadLine,
   savedRoadFor,
-  savedRoadFresh,
   savedRoadNeedsRefresh,
   savedRoadNames,
   SavedRoad,
@@ -148,9 +149,10 @@ import {
   positionInGeometry,
   roadClassAt,
   roadRows,
-  roamCacheFresh,
   roamCacheKey,
   roamNote,
+  roamPlan,
+  roamPlanNote,
   roamRetryWanted,
   routeLine,
   routePoint,
@@ -207,6 +209,7 @@ import {
 } from '../../services/city-drive.util';
 import type {
   BusShelter,
+  DriveCorner,
   FreewayExit,
   GreenArea,
   OverheadSign,
@@ -1140,6 +1143,18 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   private signageKey = '';
   readonly roamBusy = signal(false);
   readonly roamLabel = signal<string | null>(null);
+  /** Why the press is spending a map request, while `roamBusy` is on. */
+  readonly roamWhy = signal<string | null>(null);
+  /**
+   * The same reason, over the stage, while an immersive drive is rebuilding.
+   *
+   * A retry runs under an immersive drive, where the setup panel that carries
+   * `roamWhy` is hidden — and "Building route…" on a button nobody can see is
+   * not a reason. Null in Setup, so the same sentence is not printed twice.
+   */
+  readonly stageRoamWhy = computed(() =>
+    this.roamBusy() && this.sequence().length > 1 ? this.roamWhy() : null,
+  );
   /**
    * The PMTiles address THIS street uses, and the one the map is drawing now.
    *
@@ -1272,6 +1287,13 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
    */
   readonly roomPreview = signal<RoomPreview | null>(null);
   readonly roomPreviewText = computed(() => roomPreviewLine(this.roomPreview()));
+  /**
+   * Whether the room already has a street to hand a joiner.
+   *
+   * A room's route travels in `hello`, so a page with no street of its own can
+   * join one that has: this is what makes the join row reachable from Setup.
+   */
+  readonly roomHasRoute = computed(() => (this.roomPreview()?.route ?? 0) >= 2);
   /**
    * How many fliers this page is drawing as 3D planes rather than dots.
    *
@@ -1816,15 +1838,27 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     // rather than only when the drive ticks.
     this.lastTrafficRead = performance.now();
     this.trafficTimer = setInterval(() => this.tickTraffic(), TRAFFIC_TICK_MS);
-    // A lobby is a list of WHO, and the room's own answer is the only source:
-    // polled only while no room is joined and a street is on screen, which is
-    // exactly when the join row (and its preview) is drawn.
+    // A lobby is a list of WHO, and the room's own answer is the only source.
+    // Polled on the setup screen too: a room that already has a street is one
+    // this page can join without building a route, and the join row is drawn
+    // from that answer.
+    void this.refreshRoomPreview();
     this.roomPreviewTimer = setInterval(() => {
-      if (this.alive && this.multiplayer.status() === 'off' && this.sequence().length) {
+      if (this.alive && this.multiplayer.status() === 'off') {
         void this.refreshRoomPreview();
       }
     }, ROOM_PREVIEW_MS);
     void this.loadTrafficEvents();
+    // A reload is a resume: open at the corner that really drove, so a player
+    // returning to the page is in the street instead of choosing the preset and
+    // waiting for a route this browser already holds. A first visit has no
+    // corner and keeps the setup form.
+    const last = this.readLastCorner();
+    if (last) {
+      this.latText.set(last.lat.toFixed(4));
+      this.lonText.set(last.lon.toFixed(4));
+      void this.roamHere();
+    }
   }
 
   ngOnDestroy(): void {
@@ -1894,8 +1928,16 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   async joinMultiplayer(): Promise<void> {
     const route = this.sequence().map((point) => ({ lat: point.lat, lon: point.lon }));
     if (route.length < 2) {
-      this.message.set('Build a route before joining the multiplayer room.');
-      return;
+      // A room that already has a street HANDS IT OVER in `hello`, so this page
+      // does not have to build one first — only an empty room needs the first
+      // player's route. Read fresh rather than trusting the poll: a room can
+      // empty between two of them, and then the join would seat everyone at 0,0.
+      const preview = await this.multiplayer.roomPreview();
+      if ((preview?.route ?? 0) < 2) {
+        this.message.set('Build a route before joining the multiplayer room.');
+        return;
+      }
+      this.roomPreview.set(preview);
     }
     const name = this.playerName().trim() || 'Driver';
     const mode = this.joinMode();
@@ -3453,21 +3495,33 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       );
       return;
     }
+    const nowMs = Date.now();
+    const key = roamCacheKey(lat, lon);
+    const cached = this.roamCache;
+    const saved = savedRoadFor(this.loadSavedRoads(), key);
+    // The plan and the sentence under the button come from ONE decision, so the
+    // line cannot promise “no map request” while the branch below spends one.
+    const plan = roamPlan(
+      {
+        cachedAtMs: cached && cached.key === key ? cached.atMs : null,
+        savedAtMs: saved?.atMs ?? null,
+        force,
+      },
+      nowMs,
+    );
+    this.roamWhy.set(roamPlanNote(plan, saved?.atMs ?? null));
     this.roamBusy.set(true);
     this.message.set(null);
     try {
-      const key = roamCacheKey(lat, lon);
-      const cached = this.roamCache;
-      const saved = savedRoadFor(this.loadSavedRoads(), key);
       let outcome: RoamOutcome = 'no-answer';
       let road: RoamRoad | null = null;
       let savedAtMs: number | null = null;
-      if (!force && cached && cached.key === key && roamCacheFresh(cached.atMs, Date.now())) {
+      if (plan === 'memory' && cached) {
         // The same press at the same corner a moment later: the road is the
         // road, and Overpass is a public service that counts requests.
         outcome = 'road';
         road = cached.road;
-      } else if (!force && saved && savedRoadFresh(saved.atMs, Date.now())) {
+      } else if (plan === 'stored' && saved) {
         // This corner has been read before and is young enough to still be what
         // the map says, so use it instead of paying 60-140 s for an answer this
         // box already holds. `force` is the page's “Read this street again”.
@@ -3573,6 +3627,8 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       this.intersections.set(road?.intersections ?? []);
       this.exits.set(road?.exits ?? []);
       this.poiLogos.clear();
+      // The corner really drove, so it is the one a reload resumes.
+      this.rememberCorner(lat, lon);
       this.startDrive(rows);
       if (outcome === 'stored' && saved && savedRoadNeedsRefresh(saved.atMs, Date.now())) {
         // The street is driven NOW, and the map is asked behind it: a corner
@@ -3586,6 +3642,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       this.message.set(reasonText(error, 'That roam could not be built.'));
     } finally {
       this.roamBusy.set(false);
+      this.roamWhy.set(null);
     }
   }
 
@@ -3735,6 +3792,24 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     if (this.roamRetryTimer) {
       clearTimeout(this.roamRetryTimer);
       this.roamRetryTimer = null;
+    }
+  }
+
+  /** The corner a reload opens on: the last press that really drove. */
+  private readLastCorner(): DriveCorner | null {
+    try {
+      return parseDriveCorner(localStorage.getItem(DRIVE_CORNER_KEY));
+    } catch {
+      return null;
+    }
+  }
+
+  /** Keep the corner, so the next load is a resume rather than a preset. */
+  private rememberCorner(lat: number, lon: number): void {
+    try {
+      localStorage.setItem(DRIVE_CORNER_KEY, JSON.stringify({ lat, lon }));
+    } catch {
+      // A store that refuses is a page that opens on the preset, not a failed drive.
     }
   }
 

@@ -6407,6 +6407,59 @@ export function savedRoadNeedsRefresh(atMs: number, nowMs: number): boolean {
 }
 
 /**
+ * What the next press will spend its time on, decided before it starts.
+ *
+ * The button says "Building route…" for every press, which is true and tells a
+ * driver nothing: a street read a moment ago answers in a frame, while a corner
+ * this browser has never read is a query to a public service that can take a
+ * minute. Naming the basis is what makes the wait (or its absence) legible —
+ * and it is worked out in ONE place, so the sentence and the branch that
+ * actually runs cannot disagree.
+ */
+export type RoamPlan = 'memory' | 'stored' | 'stale' | 'new' | 'forced';
+
+/** Which of the sources a roam is about to use. */
+export function roamPlan(
+  input: {
+    /** The cache stamp, only when it belongs to THIS corner. */
+    cachedAtMs: number | null;
+    /** The stored street's stamp for this corner, if one is saved. */
+    savedAtMs: number | null;
+    /** "Read this street again": the map is asked whatever is stored. */
+    force: boolean;
+  },
+  nowMs: number,
+): RoamPlan {
+  if (input.force) {
+    return 'forced';
+  }
+  if (input.cachedAtMs !== null && roamCacheFresh(input.cachedAtMs, nowMs)) {
+    return 'memory';
+  }
+  if (input.savedAtMs === null) {
+    return 'new';
+  }
+  return savedRoadFresh(input.savedAtMs, nowMs) ? 'stored' : 'stale';
+}
+
+/** What a press is doing, in the page's own words, while the button is busy. */
+export function roamPlanNote(plan: RoamPlan, savedAtMs: number | null): string {
+  const when = savedAtMs ? ` on ${new Date(savedAtMs).toISOString().slice(0, 10)}` : '';
+  switch (plan) {
+    case 'memory':
+      return 'Reusing the street read a moment ago — no map request this time.';
+    case 'stored':
+      return `Reusing the street saved${when} — no map request now; a copy over a day old is re-checked in the background. Press “Read this street again” to ask the map anyway.`;
+    case 'stale':
+      return `The saved street${when} is not fresh enough to reuse, so OpenStreetMap is being asked again — this can take a minute or two.`;
+    case 'forced':
+      return 'Asking OpenStreetMap again because you pressed “Read this street again” — this can take a minute or two.';
+    default:
+      return 'This corner has not been read here before, so OpenStreetMap is being asked for the road — this can take a minute or two.';
+  }
+}
+
+/**
  * Where the streets a roam found are kept, so the same corner still drives
  * when the map service is down.
  *
@@ -6417,6 +6470,46 @@ export function savedRoadNeedsRefresh(atMs: number, nowMs: number): boolean {
  * stale OSM data rather than a claim about now, which is why the note dates it.
  */
 export const ROAM_SAVES_KEY = 'thedorey.drive.roam';
+
+/**
+ * The corner a reload opens on.
+ *
+ * A reload used to land on the default preset, so every visit began by choosing
+ * the same corner and waiting for a route the page had already driven once. The
+ * last corner that really drove is a small fact worth keeping: with the saved
+ * street behind it, reopening the page is a resume rather than a query.
+ */
+export const DRIVE_CORNER_KEY = 'thedorey.drive.corner';
+
+/** A point the page can drive from. */
+export interface DriveCorner {
+  lat: number;
+  lon: number;
+}
+
+/** The remembered corner, or null for a store that is missing or holds junk. */
+export function parseDriveCorner(text: string | null | undefined): DriveCorner | null {
+  if (!text) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  const row = parsed as { lat?: unknown; lon?: unknown } | null;
+  if (!row || typeof row !== 'object') {
+    return null;
+  }
+  if (typeof row.lat !== 'number' || !Number.isFinite(row.lat) || Math.abs(row.lat) > 85) {
+    return null;
+  }
+  if (typeof row.lon !== 'number' || !Number.isFinite(row.lon) || Math.abs(row.lon) > 180) {
+    return null;
+  }
+  return { lat: row.lat, lon: row.lon };
+}
 
 /** One street a press found, with the corner it answers for. */
 export interface SavedRoad {
