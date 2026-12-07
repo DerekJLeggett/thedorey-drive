@@ -8,9 +8,17 @@
  *   client → {kind:'join', name, resumeToken, route, mode}
  *            {kind:'input', throttle, brake, steering, fire, rise, lower, seq}
  *            {kind:'leave'}
- *   server → {kind:'hello', playerId, resumeToken, world:<snapshot>}
- *            {kind:'snapshot', tick, route, players, shots, splats}
+ *   server → {kind:'hello', playerId, resumeToken, world:<snapshot + route>}
+ *            {kind:'snapshot', tick, players, shots, splats}
  *   lobby  → GET /room/status → {room, players:[{name, mode, altitude}], route, tick}
+ *
+ * The route travels in `hello`, NOT in every tick. It is up to 400 points and
+ * is fixed once the room has one, so putting it in the tick made it 75% of a
+ * 24-player snapshot and 97% of a solo one — measured 2026-12-06, 21 KB per
+ * player per tick, ~3.4 Mbit/s of egress per client for a street that never
+ * moved. A tick carries it only on the tick where the room's route is new (the
+ * first player to bring a street may arrive after someone is already seated),
+ * and the page treats an absent `route` as "unchanged".
  *
  * The physics is a literal port of the Rust: the same speed integration
  * (20 / 42 / 7 mph per second, ceiling 120 driving and 180 flying), the same
@@ -591,7 +599,12 @@ export function stepRoom(room, nowMs) {
   stepShots(room, dt, nowMs);
 }
 
-/** The wire snapshot the page draws, sorted the way the scoreboard is. */
+/**
+ * The wire snapshot the page draws, sorted the way the scoreboard is.
+ *
+ * No `route`: see the file's header for what that cost, and `world()` for the
+ * one message that still carries it.
+ */
 export function snapshot(room) {
   const players = [...room.players.values()]
     .map((live) => ({ ...live.player }))
@@ -604,7 +617,6 @@ export function snapshot(room) {
   return {
     kind: 'snapshot',
     tick: room.tick,
-    route: room.route.map((point) => ({ lat: point.lat, lon: point.lon })),
     players,
     shots: room.shots.map((ball) => ({
       id: ball.id,
@@ -621,6 +633,14 @@ export function snapshot(room) {
       lon: splat.lon,
       ageMs: (room.tick - splat.atTick) * TICK_MS,
     })),
+  };
+}
+
+/** The joiner's world: a snapshot plus the route the ticks will not repeat. */
+export function world(room) {
+  return {
+    ...snapshot(room),
+    route: room.route.map((point) => ({ lat: point.lat, lon: point.lon })),
   };
 }
 
@@ -661,6 +681,8 @@ export class RoomHub {
     this.room = room;
     this.listeners = new Set();
     this.timer = null;
+    /** The route array the last message carried: never send one twice. */
+    this.routeSent = null;
   }
 
   start() {
@@ -708,8 +730,24 @@ export class RoomHub {
     leave(this.room, id, this.now());
   }
 
+  /**
+   * A tick's body, carrying the route only on the tick where it is new.
+   *
+   * A room with a replaced route (the first player to bring a street arrived
+   * after someone was already seated) heals itself here: the change is detected
+   * by the array's identity, so it costs one comparison per tick and nothing
+   * per listener — the body is still serialised exactly once.
+   */
   snapshotJson() {
-    return JSON.stringify(snapshot(this.room));
+    const fresh = this.room.route !== this.routeSent;
+    this.routeSent = this.room.route;
+    return JSON.stringify(fresh ? world(this.room) : snapshot(this.room));
+  }
+
+  /** The joiner's first message body, which always carries the route. */
+  worldJson() {
+    this.routeSent = this.room.route;
+    return JSON.stringify(world(this.room));
   }
 
   statusJson() {
@@ -723,7 +761,8 @@ export class RoomHub {
  *
  * The first text frame must be the join (the page sends it from the socket's
  * `open`), and everything after it is input or leave. The hello carries the
- * room's current world so a joiner draws the other cars before the next tick.
+ * room's current world — cars AND route, so a joiner draws the street and the
+ * other cars before the next tick — and no later message repeats the route.
  */
 export function attachRoom(server, hub, { path = '/room' } = {}) {
   // Attaching a room RUNS it. A host that mounts a room and forgets this one
@@ -767,7 +806,7 @@ export function attachRoom(server, hub, { path = '/room' } = {}) {
               kind: 'hello',
               playerId: entered.id,
               resumeToken: entered.resumeToken,
-              world: JSON.parse(hub.snapshotJson()),
+              world: JSON.parse(hub.worldJson()),
             }),
           );
           state.unsubscribe = hub.subscribe((body) => connection.send(body));

@@ -5,3 +5,8 @@ node_modules/
 drive/dist/
 drive/.angular/
 *.log
+# Compose reads this one, and it holds the AZ 511 key. The template travels.
+.env
+# The repo root ignores every `.env.*`, templates included; this one is the
+# documented copy-to-.env starting point, so it is re-included here.
+!.env.example

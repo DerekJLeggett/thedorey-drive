@@ -101,7 +101,13 @@ export interface RoomPreview {
 interface Snapshot {
   kind: 'snapshot';
   tick: number;
-  route: MultiplayerPoint[];
+  /**
+   * Absent means "the route has not changed" — a room sends it in the `hello`
+   * and again only if the shared street is ever replaced, because 400 points of
+   * road in every 50 ms snapshot is most of the bandwidth. An older room that
+   * repeats it every tick still reads the same here.
+   */
+  route?: MultiplayerPoint[];
   players: MultiplayerPlayer[];
   shots?: MultiplayerShot[];
   splats?: MultiplayerSplat[];
@@ -336,7 +342,9 @@ export class MultiplayerService {
         altitude: Number.isFinite(player.altitude) ? player.altitude : 0,
       })),
     );
-    this.route.set(validRoute(snapshot.route));
+    if (Array.isArray(snapshot.route)) {
+      this.route.set(validRoute(snapshot.route));
+    }
     this.shots.set(validShots(snapshot.shots));
     this.splats.set(validSplats(snapshot.splats));
     this.snapshotTick.set(snapshot.tick);

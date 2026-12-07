@@ -92,8 +92,32 @@ checkpoint laps (+3) and paintballs (60 m/s at 3°, 34 damage, a wreck worth 5,
 respawn after 3 s), and the same 15 s grace window that makes a reload a resume
 rather than a second car. It speaks the wire the page already does —
 `{kind:'join', name, resumeToken, route, mode}`, an input every 33 ms carrying
-`seq`, and `{kind:'hello', playerId, resumeToken, world}` then a `snapshot`
-every 50 ms — so the hosted page and the shell's room are one page.
+`seq`, and `{kind:'hello', playerId, resumeToken, world}` then a `snapshot` every
+50 ms — so the hosted page and the shell's room are one page.
+
+The route travels ONCE, in that `hello`. It is up to 400 points and is fixed
+once the room has one, so repeating it in every snapshot made it 75% of a
+24-player body and 97% of a solo one: measured 2026-12-06, 21 KB per player per
+50 ms and ~3.4 Mbit/s of egress each, for a street that never moved. A tick now
+carries `route` only on the tick where the room adopts a street, and a page reads
+an absent `route` as unchanged.
+
+### What a room costs
+
+Measured 2026-12-06 with a full 24-car room on a 400-point route, everyone on the
+throttle and firing; `host/test/cost.test.mjs` keeps the budgets:
+
+| | |
+| --- | --- |
+| a tick | ~0.05 ms of CPU — a rounding error against the 50 ms budget |
+| the process | ~52 MB RSS, ~5 MB heap |
+| a snapshot | ~6 KB, from ~21 KB while the route rode every tick |
+| egress | ~1 Mbit/s per client, ~23 Mbit/s for a full room |
+
+So CPU is not what a deployment buys: one shared room of at most 24 players uses
+a fraction of a percent of one core, and Node is single-threaded whichever plan
+you pick. **Size by data transfer, not vCPU** — that is the only scarce
+resource here, and `DRIVE_ROOM_URL` is the only way to run a second room.
 
 `websocket.mjs` is the RFC 6455 server half, written out because this host has
 no dependencies: masked client frames, the 16- and 64-bit length escapes,
@@ -130,6 +154,24 @@ so the same run can be:
 docker run --rm -p 8090:8090 -e AZ511_API_KEY=… \
   ghcr.io/derekjleggett/thedorey-drive:latest
 ```
+
+### Two containers on a small VM
+
+`docker-compose.yml` and `Caddyfile` are the smallest deploy that is honest
+about TLS: the host publishes no port at all, Caddy owns 80/443, obtains the
+certificate and forwards the websocket with `X-Forwarded-Proto` set — which is
+what makes `/config.js` hand the page `wss://` instead of a scheme the browser
+will refuse.
+
+```bash
+cp .env.example .env       # set SITE_ADDRESS to your domain
+SITE_ADDRESS=drive.example.com docker compose up -d --build
+```
+
+Open only 80 and 443 in the instance's firewall; nothing needs 8090. `docker
+compose up -d` without `--build` reuses the image already on the box, which is
+the way to avoid an Angular build on a 512 MB–1 GB instance — build it in CI or
+somewhere roomier and pull it first.
 
 ## Serving traffic from your own proxy instead
 
