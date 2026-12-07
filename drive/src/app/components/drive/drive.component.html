@@ -381,6 +381,19 @@
             "
           >🧊 Draw 3D cars</button>
         }
+        <span class="drive-modes__label">Facade</span>
+        @for (tone of facadeTones; track tone.key) {
+          <button
+            type="button"
+            class="drive-chip"
+            [id]="'drive-facade-' + tone.key"
+            [attr.aria-pressed]="facadeTone() === tone.key"
+            (click)="setFacadeTone(tone.key)"
+            [title]="'Build this street from ' + tone.key + ' — both facade layers take the material, in two shades'"
+          >
+            {{ tone.label }}
+          </button>
+        }
         <span class="drive-modes__label">Light</span>
         <button
           type="button"

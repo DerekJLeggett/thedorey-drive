@@ -63,6 +63,7 @@ import {
   CITY_HOOD,
   FACADE_PATTERN_B_ID,
   FACADE_PATTERN_ID,
+  FACADE_TONES,
   FACADE_VARIETY_LAYER_ID,
   flightCameraView,
   FREE_ROAM,
@@ -223,6 +224,7 @@ import type {
   GreenArea,
   OverheadSign,
   RoadIntersection,
+  FacadeTone,
   MirrorCar,
   Poi,
   PropPose,
@@ -412,6 +414,8 @@ const PROP_IMAGE_PREFIX = 'drive-prop-';
 const POI_HALO_LAYER = 'drive-poi-halos';
 const POI_BADGE_LAYER = 'drive-poi-badges';
 const TIME_STORAGE_KEY = 'thedorey.drive.time';
+/** The district's building material, kept for the next drive. */
+const FACADE_STORAGE_KEY = 'thedorey.drive.facade';
 const AUTO_STORAGE_KEY = 'thedorey.drive.auto';
 /** Whether the engine and brake are heard. ON unless somebody said no. */
 const SOUND_STORAGE_KEY = 'thedorey.drive.sound';
@@ -898,6 +902,14 @@ function storedTimeOfDay(): TimeOfDay {
   return raw === 'day' || raw === 'dusk' || raw === 'night' ? raw : 'day';
 }
 
+/** The wall material the page opens in: concrete unless somebody picked. */
+function storedFacadeTone(): FacadeTone {
+  const raw = localStorage.getItem(FACADE_STORAGE_KEY);
+  return raw === 'mixed' || raw === 'concrete' || raw === 'sandstone' || raw === 'glass'
+    ? raw
+    : 'mixed';
+}
+
 /**
  * Whether the drive follows the clock by itself. OFF by default: a person who
  * picked an hour should not find the page changing it under them, and the
@@ -1204,7 +1216,9 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   });
   /** The chips, and the hour this drive is at. */
   readonly times = TIME_OF_DAY;
+  readonly facadeTones = FACADE_TONES;
   readonly timeOfDay = signal<TimeOfDay>(storedTimeOfDay());
+  readonly facadeTone = signal<FacadeTone>(storedFacadeTone());
   /** Following the box's clock and its weather, rather than a chosen hour. */
   readonly autoConditions = signal(storedAutoConditions());
   /** The last weather reading at the drive's own coordinates, if any. */
@@ -2964,6 +2978,26 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     }
     const map = this.cityMap;
     if ((changed || wasAuto) && map && this.cityReady()) {
+      this.applyTimeOfDay(map);
+    }
+  }
+
+  /**
+   * The material every building in the district is made of.
+   *
+   * One tone, two shades: the base layer's buildings and the clone layer's
+   * take the same stone in different cuts, so picking a material does not put
+   * the whole street back on one repeated wall. Both facade images are
+   * regenerated for the hour already showing, and the choice outlives a reload.
+   */
+  setFacadeTone(tone: FacadeTone): void {
+    if (tone === this.facadeTone()) {
+      return;
+    }
+    this.facadeTone.set(tone);
+    localStorage.setItem(FACADE_STORAGE_KEY, tone);
+    const map = this.cityMap;
+    if (map && this.cityReady()) {
       this.applyTimeOfDay(map);
     }
   }
@@ -4818,10 +4852,16 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     // wet. A clear reading answers the hour's own sky unchanged.
     map.setSky(weatherSky(hour, this.weather()));
     if (map.hasImage(FACADE_PATTERN_ID)) {
-      map.updateImage(FACADE_PATTERN_ID, facadePatternImage(look.nightWindows));
+      map.updateImage(
+        FACADE_PATTERN_ID,
+        facadePatternImage(look.nightWindows, this.facadeTone()),
+      );
     }
     if (map.hasImage(FACADE_PATTERN_B_ID)) {
-      map.updateImage(FACADE_PATTERN_B_ID, facadePatternImage(look.nightWindows, 1));
+      map.updateImage(
+        FACADE_PATTERN_B_ID,
+        facadePatternImage(look.nightWindows, this.facadeTone(), 1),
+      );
     }
     for (const kind of STREET_FURNITURE_KINDS) {
       const id = `${PROP_IMAGE_PREFIX}${kind}`;
@@ -5285,14 +5325,18 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   /** Procedural facades, road paint and OSM street props. */
   private addStreetDetails(map: maplibregl.Map): void {
     if (!map.hasImage(FACADE_PATTERN_ID)) {
-      map.addImage(FACADE_PATTERN_ID, facadePatternImage(this.timeOfDay() === 'night'), {
-        pixelRatio: 1,
-      });
+      map.addImage(
+        FACADE_PATTERN_ID,
+        facadePatternImage(this.timeOfDay() === 'night', this.facadeTone()),
+        { pixelRatio: 1 },
+      );
     }
     if (!map.hasImage(FACADE_PATTERN_B_ID)) {
-      map.addImage(FACADE_PATTERN_B_ID, facadePatternImage(this.timeOfDay() === 'night', 1), {
-        pixelRatio: 1,
-      });
+      map.addImage(
+        FACADE_PATTERN_B_ID,
+        facadePatternImage(this.timeOfDay() === 'night', this.facadeTone(), 1),
+        { pixelRatio: 1 },
+      );
     }
     if (!map.hasImage(STREET_SIGN_IMAGE_ID)) {
       map.addImage(STREET_SIGN_IMAGE_ID, streetSignImage(), { pixelRatio: 1 });

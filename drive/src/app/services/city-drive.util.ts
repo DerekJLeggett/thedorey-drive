@@ -820,6 +820,22 @@ export const FACADE_PATTERN_ID = 'drive-building-facade';
 export const FACADE_PATTERN_B_ID = 'drive-building-facade-b';
 /** The clone layer that carries `FACADE_PATTERN_B_ID`. */
 export const FACADE_VARIETY_LAYER_ID = 'drive-building-facade-b';
+
+/**
+ * The wall materials the page can dress the basemap's buildings in.
+ *
+ * A tone is a whole district's masonry, not one building's: the two facade
+ * layers take the SAME tone in two shades, so a street stays varied after the
+ * player has picked a material.
+ */
+export type FacadeTone = 'mixed' | 'concrete' | 'sandstone' | 'glass';
+
+export const FACADE_TONES: readonly { key: FacadeTone; label: string }[] = [
+  { key: 'mixed', label: '🏙 Mixed' },
+  { key: 'concrete', label: '🪨 Concrete' },
+  { key: 'sandstone', label: '🧱 Sandstone' },
+  { key: 'glass', label: '🪟 Glass' },
+];
 export const STREET_SIGN_IMAGE_ID = 'drive-street-sign';
 export const STREET_FURNITURE_SOURCE = 'drive-street-furniture';
 /** The street trees' own canopy source: a sprite cannot show height. */
@@ -4411,11 +4427,22 @@ export function shelterSummary(shelters: readonly BusShelter[]): string | null {
  * which is what makes an evening street read as evening rather than as a grey
  * afternoon with the sun switched off.
  *
- * `variant` 1 is brick rather than concrete — the same grid with a warmer
- * stone, so the buildings that wear it are not the ones beside them.
+ * `tone` is the material and `shade` its lighter or darker cut: the two
+ * facade layers take the same tone in two shades, so buildings beside each
+ * other are still not a single repeated wall. `glass` widens the panes and
+ * thins the mullions, which is the whole difference between a brick block and
+ * a curtain wall at this scale.
  */
-export function facadePatternImage(night = false, variant: 0 | 1 = 0): RgbaImage {
-  const brick = variant === 1;
+export function facadePatternImage(
+  night = false,
+  tone: FacadeTone = 'mixed',
+  shade: 0 | 1 = 0,
+): RgbaImage {
+  // Mixed is the two materials on the two layers — the street this page draws
+  // before anybody has chosen. Every other tone is the same material in two
+  // shades, so the layer split still separates neighbours.
+  const material = tone === 'mixed' ? (shade === 1 ? 'sandstone' : 'concrete') : tone;
+  const glass = material === 'glass';
   const width = 64;
   const height = 64;
   const data = new Uint8ClampedArray(width * height * 4);
@@ -4428,39 +4455,41 @@ export function facadePatternImage(night = false, variant: 0 | 1 = 0): RgbaImage
   };
   // Two stones, one grid. The brick variant is the same building stock in a
   // warmer clay, so the two halves of a street do not read as one wall.
-  // Warm sandstone, not clay: a brick red wall at this scale reads as a colour
-  // the street is painted rather than as a different building material.
-  const floorStone: [number, number, number, number] = night
-    ? brick
-      ? [52, 46, 40, 255]
+  // Sandstone is warm without being clay: a brick red wall at this scale reads
+  // as a colour the street is painted rather than as a different material.
+  const stone = (light: number[], dark: number[], nightLight: number[], nightDark: number[]) => {
+    const pick = night ? nightLight : light;
+    const dim = shade === 1 ? 18 : 0;
+    const wall = (source: number[]): [number, number, number, number] => [
+      source[0] - dim,
+      source[1] - dim,
+      source[2] - dim,
+      255,
+    ];
+    return { wall: wall(pick), shadow: wall(night ? nightDark : dark) };
+  };
+  const palette = stone(
+    material === 'sandstone' ? [188, 170, 152] : material === 'glass' ? [176, 198, 212] : [194, 186, 173],
+    material === 'sandstone' ? [170, 150, 132] : material === 'glass' ? [158, 180, 196] : [174, 166, 153],
+    material === 'sandstone' ? [112, 100, 88] : material === 'glass' ? [70, 90, 106] : [98, 100, 106],
+    material === 'sandstone' ? [96, 86, 76] : material === 'glass' ? [58, 78, 94] : [84, 86, 92],
+  );
+  const wallStoneLight = palette.wall;
+  const wallStoneDark = palette.shadow;
+  const frameStone: [number, number, number, number] = night
+    ? glass
+      ? [44, 56, 66, 255]
       : [52, 54, 60, 255]
-    : brick
-      ? [88, 78, 68, 255]
+    : glass
+      ? [116, 134, 146, 255]
       : [91, 99, 108, 255];
   const mullionStone: [number, number, number, number] = night
-    ? brick
-      ? [74, 66, 58, 255]
+    ? glass
+      ? [56, 70, 80, 255]
       : [70, 72, 78, 255]
-    : brick
-      ? [116, 102, 88, 255]
+    : glass
+      ? [132, 150, 162, 255]
       : [121, 126, 130, 255];
-  // The night stone is lifted off black on purpose: at map scale a wrapped
-  // texture is all a wall shows, and masonry too dark to see makes the two
-  // stones one, and the window grid a field of flecks.
-  const wallStoneLight: [number, number, number, number] = night
-    ? brick
-      ? [112, 100, 88, 255]
-      : [98, 100, 106, 255]
-    : brick
-      ? [188, 170, 152, 255]
-      : [194, 186, 173, 255];
-  const wallStoneDark: [number, number, number, number] = night
-    ? brick
-      ? [96, 86, 76, 255]
-      : [84, 86, 92, 255]
-    : brick
-      ? [170, 150, 132, 255]
-      : [174, 166, 153, 255];
   for (let y = 0; y < height; y += 1) {
     for (let x = 0; x < width; x += 1) {
       const floor = Math.floor(y / 16);
@@ -4468,9 +4497,14 @@ export function facadePatternImage(night = false, variant: 0 | 1 = 0): RgbaImage
       const frame = x % 16 === 0 || x % 16 === 15 || y % 16 === 0;
       // A floor line is darker than an upright mullion, by day and by night.
       const floorLine = y % 16 === 0;
+      // A curtain wall is mostly glass: the pane runs to the mullions and
+      // stops one row short of the slab.
+      const pane = glass
+        ? x % 16 >= 2 && x % 16 <= 13 && y % 16 >= 2 && y % 16 <= 13
+        : x % 16 >= 4 && x % 16 <= 11 && y % 16 >= 4 && y % 16 <= 11;
       if (frame) {
-        pixel(x, y, floorLine ? floorStone : mullionStone);
-      } else if (x % 16 >= 4 && x % 16 <= 11 && y % 16 >= 4 && y % 16 <= 11) {
+        pixel(x, y, floorLine ? frameStone : mullionStone);
+      } else if (pane) {
         // After dark three quarters of the windows are lit; by day one in four.
         const lit = night ? (floor * 3 + column) % 4 !== 1 : (floor + column) % 4 === 0;
         pixel(
@@ -4763,8 +4797,10 @@ export function timeOfDayLook(kind: TimeOfDay): TimeOfDayLook {
       light: {
         anchor: 'viewport',
         position: [1.15, 320, 58],
-        color: '#9db4e0',
-        intensity: 0.3,
+        // A moonlit city is dark, not unlit: at 0.3 the walls were black and
+        // the windows were the only thing left of the buildings.
+        color: '#c3d3ee',
+        intensity: 0.62,
       },
       sky: {
         'sky-color': '#080e1c',
