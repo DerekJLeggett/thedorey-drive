@@ -5,6 +5,9 @@ node_modules/
 drive/dist/
 drive/.angular/
 *.log
+# The close-up guard's own pictures: it writes them beside the script, and they
+# are photographs of a build, not source. (CI uploads them as artifacts.)
+inspect-check*.png
 # The host's player record: runtime data, never source. (`node server.mjs`
 # writes here; a container writes to its volume instead.)
 host/data/

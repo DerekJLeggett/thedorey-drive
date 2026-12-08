@@ -905,7 +905,11 @@ function storedTimeOfDay(): TimeOfDay {
 /** The wall material the page opens in: concrete unless somebody picked. */
 function storedFacadeTone(): FacadeTone {
   const raw = localStorage.getItem(FACADE_STORAGE_KEY);
-  return raw === 'mixed' || raw === 'concrete' || raw === 'sandstone' || raw === 'glass'
+  return raw === 'mixed' ||
+    raw === 'concrete' ||
+    raw === 'sandstone' ||
+    raw === 'brick' ||
+    raw === 'glass'
     ? raw
     : 'mixed';
 }

@@ -828,12 +828,13 @@ export const FACADE_VARIETY_LAYER_ID = 'drive-building-facade-b';
  * layers take the SAME tone in two shades, so a street stays varied after the
  * player has picked a material.
  */
-export type FacadeTone = 'mixed' | 'concrete' | 'sandstone' | 'glass';
+export type FacadeTone = 'mixed' | 'concrete' | 'sandstone' | 'brick' | 'glass';
 
 export const FACADE_TONES: readonly { key: FacadeTone; label: string }[] = [
   { key: 'mixed', label: '🏙 Mixed' },
   { key: 'concrete', label: '🪨 Concrete' },
-  { key: 'sandstone', label: '🧱 Sandstone' },
+  { key: 'sandstone', label: '🏜 Sandstone' },
+  { key: 'brick', label: '🧱 Brick' },
   { key: 'glass', label: '🪟 Glass' },
 ];
 export const STREET_SIGN_IMAGE_ID = 'drive-street-sign';
@@ -4440,8 +4441,16 @@ export function facadePatternImage(
 ): RgbaImage {
   // Mixed is the two materials on the two layers — the street this page draws
   // before anybody has chosen. Every other tone is the same material in two
-  // shades, so the layer split still separates neighbours.
-  const material = tone === 'mixed' ? (shade === 1 ? 'sandstone' : 'concrete') : tone;
+  // shades, so the layer split still separates neighbours. A record rather than
+  // a conditional: adding a tone is a compile error here until it has a stone.
+  const MATERIAL_OF: Record<FacadeTone, 'concrete' | 'sandstone' | 'brick' | 'glass'> = {
+    mixed: shade === 1 ? 'sandstone' : 'concrete',
+    concrete: 'concrete',
+    sandstone: 'sandstone',
+    brick: 'brick',
+    glass: 'glass',
+  };
+  const material = MATERIAL_OF[tone];
   const glass = material === 'glass';
   const width = 64;
   const height = 64;
@@ -4453,29 +4462,56 @@ export function facadePatternImage(
     data[at + 2] = color[2];
     data[at + 3] = color[3];
   };
-  // Two stones, one grid. The brick variant is the same building stock in a
-  // warmer clay, so the two halves of a street do not read as one wall.
-  // Sandstone is warm without being clay: a brick red wall at this scale reads
-  // as a colour the street is painted rather than as a different material.
-  const stone = (light: number[], dark: number[], nightLight: number[], nightDark: number[]) => {
-    const pick = night ? nightLight : light;
-    const dim = shade === 1 ? 18 : 0;
-    const wall = (source: number[]): [number, number, number, number] => [
-      source[0] - dim,
-      source[1] - dim,
-      source[2] - dim,
-      255,
-    ];
-    return { wall: wall(pick), shadow: wall(night ? nightDark : dark) };
+  // One table, four materials: a tone is a district's whole masonry, so the
+  // palette is a lookup rather than a filter over one stone. Brick is the older
+  // stock — darker and redder than sandstone, and warm enough that the street
+  // reads as clay rather than as concrete wearing a coat.
+  const STONE: Record<
+    'concrete' | 'sandstone' | 'brick' | 'glass',
+    {
+      light: [number, number, number];
+      dark: [number, number, number];
+      nightLight: [number, number, number];
+      nightDark: [number, number, number];
+    }
+  > = {
+    concrete: {
+      light: [194, 186, 173],
+      dark: [174, 166, 153],
+      nightLight: [98, 100, 106],
+      nightDark: [84, 86, 92],
+    },
+    sandstone: {
+      light: [188, 170, 152],
+      dark: [170, 150, 132],
+      nightLight: [112, 100, 88],
+      nightDark: [96, 86, 76],
+    },
+    brick: {
+      light: [156, 96, 82],
+      dark: [138, 82, 70],
+      nightLight: [86, 54, 48],
+      nightDark: [72, 45, 40],
+    },
+    glass: {
+      light: [176, 198, 212],
+      dark: [158, 180, 196],
+      nightLight: [70, 90, 106],
+      nightDark: [58, 78, 94],
+    },
   };
-  const palette = stone(
-    material === 'sandstone' ? [188, 170, 152] : material === 'glass' ? [176, 198, 212] : [194, 186, 173],
-    material === 'sandstone' ? [170, 150, 132] : material === 'glass' ? [158, 180, 196] : [174, 166, 153],
-    material === 'sandstone' ? [112, 100, 88] : material === 'glass' ? [70, 90, 106] : [98, 100, 106],
-    material === 'sandstone' ? [96, 86, 76] : material === 'glass' ? [58, 78, 94] : [84, 86, 92],
-  );
-  const wallStoneLight = palette.wall;
-  const wallStoneDark = palette.shadow;
+  const palette = STONE[material];
+  // The second layer takes the same stone one shade down, so picking a material
+  // does not put the whole street back on one repeated wall.
+  const dim = shade === 1 ? 18 : 0;
+  const wall = (source: readonly number[]): [number, number, number, number] => [
+    source[0] - dim,
+    source[1] - dim,
+    source[2] - dim,
+    255,
+  ];
+  const wallStoneLight = wall(night ? palette.nightLight : palette.light);
+  const wallStoneDark = wall(night ? palette.nightDark : palette.dark);
   const frameStone: [number, number, number, number] = night
     ? glass
       ? [44, 56, 66, 255]
@@ -4494,9 +4530,9 @@ export function facadePatternImage(
     for (let x = 0; x < width; x += 1) {
       const floor = Math.floor(y / 16);
       // Each material has a rhythm of its own. A curtain wall is a 32 px bay of
-      // ribbon glazing; sandstone is a tall punched window between piers; and
-      // concrete keeps the plain square. Colour alone made three materials look
-      // like one wall relit.
+      // ribbon glazing; sandstone is a tall punched window between piers; brick
+      // is a small sash in a wide pier; and concrete keeps the plain square.
+      // Colour alone made three materials look like one wall relit.
       const bay = glass ? 32 : 16;
       const column = Math.floor(x / bay);
       const across = x % bay;
@@ -4507,7 +4543,9 @@ export function facadePatternImage(
         ? across >= 1 && across <= bay - 2 && y % 16 >= 2 && y % 16 <= 13
         : material === 'sandstone'
           ? across >= 5 && across <= 10 && y % 16 >= 3 && y % 16 <= 12
-          : across >= 4 && across <= 11 && y % 16 >= 4 && y % 16 <= 11;
+          : material === 'brick'
+            ? across >= 6 && across <= 9 && y % 16 >= 5 && y % 16 <= 10
+            : across >= 4 && across <= 11 && y % 16 >= 4 && y % 16 <= 11;
       if (frame) {
         pixel(x, y, floorLine ? frameStone : mullionStone);
       } else if (pane) {

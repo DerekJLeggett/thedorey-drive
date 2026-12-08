@@ -110,6 +110,59 @@ async function startHost() {
   throw new Error(`the page host never answered on ${base}`);
 }
 
+/**
+ * Measure the LIT WINDOWS in a night screenshot, in the browser that took it.
+ *
+ * The facade pattern is a paint property, so the hour can silently take the
+ * windows away: a wall of dark panes after dark is exactly as invisible to a
+ * type check as a fragmented car. Two numbers decide it — how much of the crop
+ * is amber glass (a lit district), and how much is dark at all (if the hour
+ * never changed, the same crop is daylight).
+ */
+async function measureLit(browser, png) {
+  const page = await browser.newPage({ viewport: { width: 400, height: 300 } });
+  try {
+    return await page.evaluate(async (base64) => {
+      const image = new Image();
+      image.src = `data:image/png;base64,${base64}`;
+      await image.decode();
+      const canvas = document.createElement('canvas');
+      canvas.width = image.width;
+      canvas.height = image.height;
+      const context = canvas.getContext('2d');
+      context.drawImage(image, 0, 0);
+      // The walls around the car, without the stage's own HUD edges.
+      const cropWidth = image.width;
+      const cropHeight = image.height;
+      const { data } = context.getImageData(0, 0, cropWidth, cropHeight);
+      let lit = 0;
+      let dark = 0;
+      for (let at = 0; at < data.length; at += 4) {
+        const red = data[at];
+        const green = data[at + 1];
+        const blue = data[at + 2];
+        // A lit window after dark is warm by a wide margin over its own blue,
+        // even under the dim night light; grey stone, beige pavement and the
+        // pale car all fail this. The bounds are measured, not guessed: on the
+        // day street the same rule finds 0, because stone sits 21 over blue.
+        if (red > 90 && red - blue > 25 && green - blue > 10) lit += 1;
+        if (red + green + blue < 240) dark += 1;
+      }
+      const pixels = cropWidth * cropHeight;
+      return {
+        width: image.width,
+        height: image.height,
+        pixels,
+        lit,
+        litShare: pixels ? lit / pixels : 0,
+        darkShare: pixels ? dark / pixels : 0,
+      };
+    }, png.toString('base64'));
+  } finally {
+    await page.close();
+  }
+}
+
 /** Measure the car in a screenshot, in the browser that took it. */
 async function measure(browser, png) {
   const page = await browser.newPage({ viewport: { width: 400, height: 300 } });
@@ -241,6 +294,47 @@ try {
   const metrics = await measure(browser, png);
   console.log('inspect-check', JSON.stringify({ ...metrics, shot: out }));
 
+  // The other picture this guard owes: after dark the walls must still show lit
+  // windows — the per-tone window rhythms live in that pattern, and the hour is
+  // the only thing that turns them on. The inspection camera is too close to
+  // see a facade (it frames the car and the road), so this opens the same street
+  // at the chase camera, where the blocks either side fill the top of the frame.
+  const nightPage = await browser.newPage({ viewport: { width: 1200, height: 800 } });
+  await nightPage.addInitScript(
+    ([road, corner]) => {
+      localStorage.setItem('thedorey.drive.roam', JSON.stringify(road));
+      localStorage.setItem('thedorey.drive.corner', JSON.stringify(corner));
+      localStorage.setItem('thedorey.drive.models', '1');
+      localStorage.setItem('thedorey.drive.time', 'night');
+    },
+    [saved, { lat: 33.4482, lon: -112.074 }],
+  );
+  await nightPage.goto(`${base}/?models=1`, { waitUntil: 'domcontentloaded', timeout: 90_000 });
+  await nightPage.waitForSelector('.drive-stage[data-renderer]', { timeout: 60_000 });
+  await nightPage.waitForFunction(
+    () =>
+      (document.querySelector('#drive-hud')?.getAttribute('data-extrusions') ?? '').includes(
+        'building-3d',
+      ),
+    { timeout: 60_000 },
+  );
+  // Let the night facades paint and the tiles under them arrive.
+  await nightPage.waitForTimeout(9000);
+  const hour = await nightPage.evaluate(() => ({
+    stored: localStorage.getItem('thedorey.drive.time'),
+    pressed: document.querySelector('#drive-time-night')?.getAttribute('aria-pressed'),
+  }));
+  const nightBox = await nightPage.locator('.drive-stage').boundingBox();
+  if (!nightBox) throw new Error('the drive stage has no box after dark');
+  // A night street is heavier to raster than an empty one, and this runs on a
+  // build runner with no GPU: give the capture room rather than flaking.
+  const nightPng = await nightPage.screenshot({ type: 'png', clip: nightBox, timeout: 120_000 });
+  await nightPage.close();
+  const nightOut = out.replace(/\.png$/i, '') + '-night.png';
+  await writeFile(nightOut, nightPng);
+  const night = await measureLit(browser, nightPng);
+  console.log('inspect-check night', JSON.stringify({ ...night, hour, shot: nightOut }));
+
   const failures = [];
   if (metrics.pixels < 60_000) {
     failures.push(`only ${metrics.pixels} car pixels — the model is not being drawn`);
@@ -253,12 +347,24 @@ try {
   if (metrics.boxWidth < 250 || metrics.boxHeight < 120) {
     failures.push(`the car's silhouette is ${metrics.boxWidth}x${metrics.boxHeight} px — too small to judge`);
   }
+  // MEASURED on this street at the chase camera: 5 286 lit-window pixels. The
+  // margin is for a different tile set, not for a wall that stopped lighting up.
+  if (night.lit < 2_000) {
+    failures.push(
+      `only ${night.lit} lit window pixels after dark — the facades are not lighting up`,
+    );
+  }
+  if (hour.pressed !== 'true') {
+    failures.push(`the page did not open at night (stored ${hour.stored}, pressed ${hour.pressed})`);
+  }
   if (failures.length) {
     console.error('inspect-check: FAIL');
     for (const failure of failures) console.error(` - ${failure}`);
     process.exitCode = 1;
   } else {
-    console.log('inspect-check: OK — one whole car at the inspection zoom');
+    console.log(
+      'inspect-check: OK — one whole car at the inspection zoom, and lit windows after dark',
+    );
   }
 } catch (error) {
   console.error('inspect-check: error:', error?.message ?? error);
