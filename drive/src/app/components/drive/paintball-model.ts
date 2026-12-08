@@ -15,8 +15,8 @@
  * same mercator conventions and the same box builder — because a ball above a
  * street and a plane above a city are the same problem.
  */
-import type { AircraftMesh, Mat4 } from '../world-view/aircraft-model';
-import { aircraftModelMatrix, beveledAircraftMesh } from '../world-view/aircraft-model';
+import type { AircraftMesh, Mat4, MeshShape } from '../world-view/aircraft-model';
+import { aircraftModelMatrix, detailedMesh } from '../world-view/aircraft-model';
 import { isBossId } from './boss-model';
 
 /**
@@ -146,16 +146,39 @@ export function paintballMesh(): AircraftMesh {
  *
  * It points forward (nose at -y), because that is where the car faces and a
  * barrel pointing anywhere else would be a lie about where a shot goes.
+ *
+ * A barrel is a TUBE and a mount is a turntable, so both are lofts: the barrel
+ * carries a muzzle ring so its tip is a mouth rather than a cut end, and the
+ * mount domes over the roof instead of standing on it as a brick. This is the
+ * part a player looks at from inside the car every time they fire, so it is the
+ * last thing on the page that should read as a crate.
  */
-const TURRET_PARTS = [
-  // The mount, sitting on the cabin roof.
-  { center: [0, 0.02, 0.4] as const, size: [0.2, 0.24, 0.08] as const },
-  // The barrel, over the bonnet.
-  { center: [0, -0.2, 0.47] as const, size: [0.07, 0.62, 0.07] as const },
+const TURRET_PARTS: readonly MeshShape[] = [
+  // The mount, domed over the cabin roof.
+  {
+    shape: 'loft',
+    segments: 12,
+    rings: [
+      { z: 0.36, rx: 0.062, ry: 0.078, cy: 0.02 },
+      { z: 0.4, rx: 0.076, ry: 0.092, cy: 0.02 },
+      { z: 0.44, rx: 0.06, ry: 0.076, cy: 0.02 },
+    ],
+  },
+  // The barrel, out over the bonnet, with the muzzle ring at its tip.
+  {
+    shape: 'loft',
+    axis: 'y',
+    segments: 10,
+    rings: [
+      { z: -0.48, rx: 0.019, ry: 0.019, cx: 0.455 },
+      { z: -0.45, rx: 0.028, ry: 0.028, cx: 0.455 },
+      { z: 0.0, rx: 0.027, ry: 0.027, cx: 0.455 },
+    ],
+  },
 ];
 
 export function paintballTurretMesh(): AircraftMesh {
-  return beveledAircraftMesh(TURRET_PARTS, 0.02);
+  return detailedMesh(TURRET_PARTS, 0.012);
 }
 
 /**

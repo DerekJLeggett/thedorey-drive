@@ -288,10 +288,8 @@ import {
 } from './paintball-model';
 import {
   type BossKind,
-  bossBodyColor,
   bossBodyMatrix,
   bossKindOf,
-  bossLimbColor,
   bossLimbMatrix,
   bossLimbMesh,
   bossMark,
@@ -305,6 +303,7 @@ import {
   VEHICLE_LENGTH_M,
   VEHICLE_MODEL_LAYER_ID,
   VEHICLE_VERTEX_SHADER,
+  PALETTE_WHITE,
   PLANE_SPAN_M,
   planeMesh,
   planeModelMatrix,
@@ -320,7 +319,6 @@ import {
   vehicleModelMatrix,
 } from './vehicle-model';
 import {
-  hydrantColor,
   hydrantHeading,
   hydrantMesh,
   hydrantModelMatrix,
@@ -622,6 +620,13 @@ interface MeshBuffers {
   normals: WebGLBuffer;
   /** Baked occlusion, when the mesh has it; null is drawn at full shade. */
   shade: WebGLBuffer | null;
+  /**
+   * The mesh's own palette, when it has one; null is drawn at `uColor` alone.
+   *
+   * A monster's hide, its plates and its eye are three colours on one body, and
+   * a hydrant's silver bonnet is not red — neither can be said with a uniform.
+   */
+  colours: WebGLBuffer | null;
   indices: WebGLBuffer;
   count: number;
 }
@@ -683,6 +688,7 @@ interface Vehicle3dState {
   hydrantPositions: WebGLBuffer;
   hydrantNormals: WebGLBuffer;
   hydrantShade: WebGLBuffer | null;
+  hydrantColours: WebGLBuffer | null;
   hydrantIndices: WebGLBuffer;
   hydrantCount: number;
   aPos: number;
@@ -719,6 +725,9 @@ interface Vehicle3dState {
   planePositions: WebGLBuffer;
   planeNormals: WebGLBuffer;
   planeShade: WebGLBuffer | null;
+  /** Pale airframe, tinted glass: a plane wears the player's paint and still
+   * has a canopy (see `AEROPLANE_PARTS`). */
+  planeColours: WebGLBuffer | null;
   planeIndices: WebGLBuffer;
   planeCount: number;
   /**
@@ -7225,11 +7234,13 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         positions: Float32Array;
         normals: Float32Array;
         shade?: Float32Array;
+        colours?: Uint8Array;
         indices: Uint16Array;
       }): MeshBuffers => ({
         positions: upload(gl.ARRAY_BUFFER, mesh.positions),
         normals: upload(gl.ARRAY_BUFFER, mesh.normals),
         shade: mesh.shade ? upload(gl.ARRAY_BUFFER, mesh.shade) : null,
+        colours: mesh.colours ? upload(gl.ARRAY_BUFFER, mesh.colours) : null,
         indices: upload(gl.ELEMENT_ARRAY_BUFFER, mesh.indices),
         count: mesh.indices.length,
       });
@@ -7271,11 +7282,13 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         hydrantPositions: upload(gl.ARRAY_BUFFER, hydrant.positions),
         hydrantNormals: upload(gl.ARRAY_BUFFER, hydrant.normals),
         hydrantShade: hydrant.shade ? upload(gl.ARRAY_BUFFER, hydrant.shade) : null,
+        hydrantColours: hydrant.colours ? upload(gl.ARRAY_BUFFER, hydrant.colours) : null,
         hydrantIndices: upload(gl.ELEMENT_ARRAY_BUFFER, hydrant.indices),
         hydrantCount: hydrant.indices.length,
         planePositions: upload(gl.ARRAY_BUFFER, plane.positions),
         planeNormals: upload(gl.ARRAY_BUFFER, plane.normals),
         planeShade: plane.shade ? upload(gl.ARRAY_BUFFER, plane.shade) : null,
+        planeColours: plane.colours ? upload(gl.ARRAY_BUFFER, plane.colours) : null,
         planeIndices: upload(gl.ELEMENT_ARRAY_BUFFER, plane.indices),
         planeCount: plane.indices.length,
         bosses: {
@@ -7795,6 +7808,30 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     gl.uniform1f(state.uVertexColor, on ? 1 : 0);
   }
 
+  /**
+   * Point the palette attribute at a mesh's own colours, or turn it off.
+   *
+   * The car, the far car and the traffic already worked this way; the plane, the
+   * monsters and the hydrant are the same statement one level down — a canopy, a
+   * dorsal plate and a chrome bonnet are parts of ONE body and cannot be an
+   * `uColor`. A mesh with no palette (a ball, a roof bar) is drawn at `uColor`
+   * exactly as before, which is why this takes a buffer and not a mesh.
+   */
+  private bindVehiclePalette(
+    gl: WebGLRenderingContext,
+    state: Vehicle3dState,
+    colours: WebGLBuffer | null,
+  ): void {
+    if (!colours || state.aColor < 0) {
+      this.setVehicleVertexColor(gl, state, false);
+      return;
+    }
+    gl.enableVertexAttribArray(state.aColor);
+    gl.bindBuffer(gl.ARRAY_BUFFER, colours);
+    gl.vertexAttribPointer(state.aColor, 3, gl.UNSIGNED_BYTE, true, 0, 0);
+    gl.uniform1f(state.uVertexColor, 1);
+  }
+
   private renderVehicleModels(
     gl: WebGLRenderingContext,
     input: maplibregl.CustomRenderMethodInput,
@@ -7938,7 +7975,9 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     // the room's altitude stacked on the terrain under it. Drawn after the cars
     // and before the road's traffic, whose block re-binds the car buffers.
     if (state.planeCount && state.planes.length) {
-      this.setVehicleVertexColor(gl, state, false);
+      // The airframe is white, so the player's paint still tints the plane — and
+      // the canopy, the tyres and the prop keep their own shades under it.
+      this.bindVehiclePalette(gl, state, state.planeColours);
       gl.bindBuffer(gl.ARRAY_BUFFER, state.planePositions);
       gl.vertexAttribPointer(state.aPos, 3, gl.FLOAT, false, 0, 0);
       gl.bindBuffer(gl.ARRAY_BUFFER, state.planeNormals);
@@ -7979,7 +8018,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     const foeKind = bossKindOf(state.foe?.id);
     const boss = foeKind ? state.bosses[foeKind] : null;
     if (state.foe && foeKind && boss) {
-      this.setVehicleVertexColor(gl, state, false);
+      this.bindVehiclePalette(gl, state, boss.body.colours);
       const swing = bossSwingDegrees(foeKind, performance.now());
       const pose = {
         lat: state.foe.lat,
@@ -7993,8 +8032,11 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
           this.groundHeight(state.foe.lat, state.foe.lon) +
           Math.max(0, state.foe.altitude),
       };
-      const body = bossBodyColor(foeKind);
-      gl.uniform3f(state.uColor, body[0], body[1], body[2]);
+      // The monster's palette IS its colour (hide, belly, plates, eye), so the
+      // uniform is white: multiplying by the profile's own green would tint the
+      // pale belly and the amber eye green with it. The profile colour is still
+      // the boss bar's emblem, which is where a driver reads which beast it is.
+      gl.uniform3f(state.uColor, PALETTE_WHITE[0], PALETTE_WHITE[1], PALETTE_WHITE[2]);
       gl.bindBuffer(gl.ARRAY_BUFFER, boss.body.positions);
       gl.vertexAttribPointer(state.aPos, 3, gl.FLOAT, false, 0, 0);
       gl.bindBuffer(gl.ARRAY_BUFFER, boss.body.normals);
@@ -8004,8 +8046,6 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       this.setVehicleModel(gl, state, bossBodyMatrix(foeKind, pose, swing));
       gl.drawElements(gl.TRIANGLES, boss.body.count, gl.UNSIGNED_SHORT, 0);
 
-      const limb = bossLimbColor(foeKind);
-      gl.uniform3f(state.uColor, limb[0], limb[1], limb[2]);
       for (const side of [1, -1] as const) {
         const mesh = side === 1 ? boss.right : boss.left;
         gl.bindBuffer(gl.ARRAY_BUFFER, mesh.positions);
@@ -8013,6 +8053,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         gl.bindBuffer(gl.ARRAY_BUFFER, mesh.normals);
         gl.vertexAttribPointer(state.aNormal, 3, gl.FLOAT, false, 0, 0);
         this.setVehicleShade(gl, state, mesh.shade);
+        this.bindVehiclePalette(gl, state, mesh.colours);
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.indices);
         this.setVehicleModel(gl, state, bossLimbMatrix(foeKind, pose, side, swing));
         gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_SHORT, 0);
@@ -8097,9 +8138,10 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       gl.vertexAttribPointer(state.aNormal, 3, gl.FLOAT, false, 0, 0);
       this.setVehicleShade(gl, state, state.hydrantShade);
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, state.hydrantIndices);
-      this.setVehicleVertexColor(gl, state, false);
-      const paint = hydrantColor();
-      gl.uniform3f(state.uColor, paint[0], paint[1], paint[2]);
+      // Red body, silver bonnet, brass nut: the palette carries the whole of it,
+      // so the uniform is white (see `HYDRANT_PARTS`).
+      this.bindVehiclePalette(gl, state, state.hydrantColours);
+      gl.uniform3f(state.uColor, PALETTE_WHITE[0], PALETTE_WHITE[1], PALETTE_WHITE[2]);
       for (const hydrant of this.hydrantInstances) {
         this.setVehicleModel(gl, state, hydrantModelMatrix({
             lat: hydrant.lat,

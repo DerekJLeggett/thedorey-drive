@@ -20,8 +20,8 @@
  * Kept out of the component for the same reason as `vehicle-model`: jsdom has no
  * WebGL, and the mesh, the size and the yaw are data a unit test can hold.
  */
-import type { AircraftMesh, Mat4 } from '../world-view/aircraft-model';
-import { beveledAircraftMesh } from '../world-view/aircraft-model';
+import type { AircraftMesh, Mat4, MeshShape } from '../world-view/aircraft-model';
+import { detailedMesh } from '../world-view/aircraft-model';
 import type { StreetFurniture } from '../../services/city-drive.util';
 import type { VehiclePlacement } from './vehicle-model';
 import { vehicleModelMatrix } from './vehicle-model';
@@ -35,39 +35,6 @@ import { vehicleModelMatrix } from './vehicle-model';
  */
 export const HYDRANT_HEIGHT_M = 0.9;
 
-interface BoxPart {
-  center: readonly [number, number, number];
-  size: readonly [number, number, number];
-}
-
-/**
- * A hydrant in five boxes, one unit tall.
- *
- * A real one is a casting, not a stack of prisms — but at 0.9 m and a few dozen
- * pixels the silhouette is the whole read: a wide foot, a narrow barrel, the
- * collar, the domed cap, and the two nozzles that stick out far enough to be the
- * thing that makes it a hydrant rather than a bollard.
- */
-const HYDRANT_PARTS: readonly BoxPart[] = [
-  // The foot, bolted to the pavement.
-  { center: [0, 0, 0.065], size: [0.62, 0.56, 0.13] },
-  // The barrel.
-  { center: [0, 0, 0.37], size: [0.34, 0.32, 0.48] },
-  // The side nozzles, the one asymmetric read at this size.
-  { center: [0, 0, 0.48], size: [0.58, 0.16, 0.13] },
-  // The collar under the cap.
-  { center: [0, 0, 0.66], size: [0.44, 0.42, 0.08] },
-  // The cap.
-  { center: [0, 0, 0.8], size: [0.26, 0.25, 0.2] },
-];
-
-/** The hydrant mesh: one unit tall, standing on z = 0. */
-export function hydrantMesh(): AircraftMesh {
-  // A hydrant is a casting, so the edges of its boxes get a chamfer: at the
-  // hood camera the rounding is most of what separates it from a bollard.
-  return beveledAircraftMesh(HYDRANT_PARTS, 0.03);
-}
-
 /**
  * A hydrant's paint.
  *
@@ -75,10 +42,129 @@ export function hydrantMesh(): AircraftMesh {
  * colour is a convention rather than a choice — and the one thing a driver
  * should be able to pick out of a pavement at a glance.
  */
-const HYDRANT_RGB: [number, number, number] = [196, 30, 58];
+const HYDRANT_RGB: readonly [number, number, number] = [196, 30, 58];
 
 export function hydrantColor(): [number, number, number] {
   return HYDRANT_RGB.map((channel) => channel / 255) as [number, number, number];
+}
+
+/** The same red in the palette's 0…255 units, which is what the mesh stores. */
+const HYDRANT_PAINT = HYDRANT_RGB;
+const CAST_IRON: readonly [number, number, number] = [138, 34, 46];
+const SILVER: readonly [number, number, number] = [186, 190, 198];
+const BRASS: readonly [number, number, number] = [176, 146, 90];
+
+/**
+ * A hydrant, one unit tall and a real casting rather than five boxes.
+ *
+ * A fire hydrant is the one piece of street furniture a driver stands next to
+ * at the hood camera, and a stack of prisms does not survive that distance: its
+ * barrel is a cylinder with a swelling shoulder, its bonnet is a dome, and its
+ * nozzles are tubes that end in a cap. Those are lofts — a ring per change of
+ * width — and the boxes are gone entirely except for nothing at all, which is
+ * the point of the builder the traffic car's saloon is drawn with.
+ *
+ * It is also the first prop here with a PALETTE: a hydrant is red with a silver
+ * bonnet and a brass nut, and one `uColor` can only ever make it red all over.
+ */
+const HYDRANT_PARTS: readonly MeshShape[] = [
+  // The foot flange, flared where it meets the pavement.
+  {
+    shape: 'loft',
+    segments: 14,
+    rgb: CAST_IRON,
+    rings: [
+      { z: 0, rx: 0.275, ry: 0.262 },
+      { z: 0.02, rx: 0.288, ry: 0.274 },
+      { z: 0.1, rx: 0.245, ry: 0.234 },
+    ],
+  },
+  // The barrel, swelling into the collar.
+  {
+    shape: 'loft',
+    segments: 16,
+    rgb: HYDRANT_PAINT,
+    rings: [
+      { z: 0.06, rx: 0.17, ry: 0.162 },
+      { z: 0.24, rx: 0.158, ry: 0.15 },
+      { z: 0.46, rx: 0.164, ry: 0.156 },
+      { z: 0.66, rx: 0.19, ry: 0.181 },
+    ],
+  },
+  // The collar, the machined ring the bonnet sits on.
+  {
+    shape: 'loft',
+    segments: 16,
+    rgb: SILVER,
+    rings: [
+      { z: 0.635, rx: 0.203, ry: 0.194 },
+      { z: 0.675, rx: 0.214, ry: 0.204 },
+      { z: 0.7, rx: 0.178, ry: 0.17 },
+    ],
+  },
+  // The bonnet: a dome, not a lid.
+  {
+    shape: 'loft',
+    segments: 16,
+    rgb: SILVER,
+    rings: [
+      { z: 0.685, rx: 0.172, ry: 0.164 },
+      { z: 0.78, rx: 0.128, ry: 0.122 },
+      { z: 0.855, rx: 0.072, ry: 0.069 },
+      { z: 0.885, rx: 0.028, ry: 0.027 },
+    ],
+  },
+  // The operating nut on top.
+  {
+    shape: 'loft',
+    segments: 8,
+    rgb: BRASS,
+    rings: [
+      { z: 0.872, rx: 0.058, ry: 0.05 },
+      { z: 0.9, rx: 0.046, ry: 0.04 },
+    ],
+  },
+  // The two side nozzles, one written and one mirrored.
+  {
+    shape: 'loft',
+    axis: 'x',
+    segments: 10,
+    rgb: SILVER,
+    rings: [
+      { z: 0.12, rx: 0.072, ry: 0.072, cy: 0.5 },
+      { z: 0.26, rx: 0.062, ry: 0.062, cy: 0.5 },
+      { z: 0.3, rx: 0.046, ry: 0.046, cy: 0.5 },
+    ],
+  },
+  {
+    shape: 'loft',
+    axis: 'x',
+    segments: 10,
+    rgb: SILVER,
+    mirrorX: true,
+    rings: [
+      { z: 0.12, rx: 0.072, ry: 0.072, cy: 0.5 },
+      { z: 0.26, rx: 0.062, ry: 0.062, cy: 0.5 },
+      { z: 0.3, rx: 0.046, ry: 0.046, cy: 0.5 },
+    ],
+  },
+  // The front nozzle, facing the street.
+  {
+    shape: 'loft',
+    axis: 'y',
+    segments: 10,
+    rgb: SILVER,
+    rings: [
+      { z: -0.1, rx: 0.066, ry: 0.066, cx: 0.52 },
+      { z: -0.26, rx: 0.058, ry: 0.058, cx: 0.52 },
+      { z: -0.3, rx: 0.042, ry: 0.042, cx: 0.52 },
+    ],
+  },
+];
+
+/** The hydrant mesh: one unit tall, standing on z = 0, painted per part. */
+export function hydrantMesh(): AircraftMesh {
+  return detailedMesh(HYDRANT_PARTS, 0.012);
 }
 
 export interface HydrantPlacement {

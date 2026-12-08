@@ -62,6 +62,16 @@ export interface AircraftMesh {
    * has. The range is what keeps a palette correct whatever the geometry costs.
    */
   ranges?: readonly MeshRange[];
+  /**
+   * Per-vertex palette, 0…255 a channel, drawn NORMALISED by the drive page's
+   * shader and multiplied by its `uColor`.
+   *
+   * This is the other half of what made the baked saloon read as a car: a
+   * windscreen and a tyre are the same object as the paint, and a plain
+   * `uColor` cannot say so. Meshes without it (the world page's aeroplane, a
+   * paintball) are drawn at one colour, exactly as before.
+   */
+  colours?: Uint8Array;
 }
 
 export interface MeshRange {
@@ -375,7 +385,525 @@ export function beveledAircraftMesh(
   };
 }
 
+/** A palette entry in the units the shader's NORMALISED byte attribute takes. */
+export type Rgb255 = readonly [number, number, number];
 
+const PALETTE_WHITE: Rgb255 = [255, 255, 255];
+
+/**
+ * One cross-section of a loft, in the part's own local frame.
+ *
+ * The loft runs along local +z and every ring is an ellipse in local x/y: `rx`
+ * and `ry` are its half-widths, `cx` and `cy` its centre. Sliding those four
+ * numbers along z is how a fuselage tapers, a hydrant barrel swells, a tail
+ * comes to a point and a monster's chest is rounder than its hips — the shapes
+ * a stack of boxes cannot make without a visible step at every joint.
+ */
+export interface LoftRing {
+  z: number;
+  rx: number;
+  ry: number;
+  cx?: number;
+  cy?: number;
+}
+
+/**
+ * A part of a model: a chamfered box, or a loft between rings.
+ *
+ * The box is the shape this repository already had and is still the right one
+ * for a panel, a plate or a strut. A loft is for anything that is ROUND in the
+ * world — a fuselage, a barrel, a limb, a torso — because a box's silhouette is
+ * a rectangle at every angle and the eye reads that as a crate, which is what
+ * the first version of every model on this page was.
+ */
+export type MeshShape =
+  | {
+      shape: 'box';
+      center: readonly [number, number, number];
+      size: readonly [number, number, number];
+      bevel?: number;
+      rgb?: Rgb255;
+    }
+  | {
+      shape: 'loft';
+      rings: readonly LoftRing[];
+      /** Radial segments around the ring: 12 is round at a hundred pixels. */
+      segments?: number;
+      /**
+       * Which world axis the loft's local +z becomes.
+       *
+       * The three choices are CYCLIC permutations of (x, y, z), so each is a
+       * rotation and the triangle winding survives: a wing lofted along x, an
+       * aeroplane body along y (its nose is -y) and a hydrant barrel along z are
+       * the same builder with one word changed.
+       */
+      axis?: 'x' | 'y' | 'z';
+      /** Build the mirror image in x, for a left wing from one written right one. */
+      mirrorX?: boolean;
+      rgb?: Rgb255;
+    };
+
+/** A triangle soup being built for one part, in the model's own coordinates. */
+interface PartSoup {
+  positions: number[];
+  normals: number[];
+}
+
+function pushTriangle(soup: PartSoup, points: Vec3[], normals: Vec3[]): void {
+  for (let corner = 0; corner < 3; corner += 1) {
+    soup.positions.push(points[corner][0], points[corner][1], points[corner][2]);
+    soup.normals.push(normals[corner][0], normals[corner][1], normals[corner][2]);
+  }
+}
+
+/** The faces of a chamfered box, wound outward and flat-shaded. */
+function boxSoup(
+  center: readonly [number, number, number],
+  size: readonly [number, number, number],
+  bevel: number,
+): PartSoup {
+  const soup: PartSoup = { positions: [], normals: [] };
+  const half: Vec3 = [size[0] / 2, size[1] / 2, size[2] / 2];
+  for (const poly of chamferPolys(half, bevel)) {
+    const points: Vec3[] = poly.map(([x, y, z]) => [
+      x + center[0],
+      y + center[1],
+      z + center[2],
+    ]);
+    let normal = normal3(
+      cross3(
+        [points[1][0] - points[0][0], points[1][1] - points[0][1], points[1][2] - points[0][2]],
+        [points[2][0] - points[0][0], points[2][1] - points[0][1], points[2][2] - points[0][2]],
+      ),
+    );
+    const centroid: Vec3 = [0, 0, 0];
+    for (const point of points) {
+      centroid[0] += point[0] / points.length;
+      centroid[1] += point[1] / points.length;
+      centroid[2] += point[2] / points.length;
+    }
+    const outward: Vec3 = [
+      centroid[0] - center[0],
+      centroid[1] - center[1],
+      centroid[2] - center[2],
+    ];
+    if (dot3(normal, outward) < 0) {
+      points.reverse();
+      normal = [-normal[0], -normal[1], -normal[2]];
+    }
+    const flat: Vec3[] = points.map(() => normal);
+    for (let corner = 1; corner < points.length - 1; corner += 1) {
+      pushTriangle(soup, [points[0], points[corner], points[corner + 1]], [flat[0], flat[corner], flat[corner + 1]]);
+    }
+  }
+  return soup;
+}
+
+/**
+ * The surface of a lofted body, wound outward, with a SMOOTH normal per ring
+ * vertex.
+ *
+ * The normal is the cross product of the two surface tangents at the vertex:
+ * one around the ring, one along the loft (which is where the radius and centre
+ * slopes enter). That is what makes a twelve-segment barrel read as round rather
+ * than as a dodecagon, and it is the difference between a monster's arm and a
+ * length of guttering.
+ */
+function loftsSoup(
+  rings: readonly LoftRing[],
+  segments: number,
+  axis: 'x' | 'y' | 'z',
+  mirrorX: boolean,
+): PartSoup {
+  const soup: PartSoup = { positions: [], normals: [] };
+  const ordered = [...rings].sort((a, b) => a.z - b.z);
+  if (ordered.length < 2) {
+    return soup;
+  }
+  const count = Math.max(3, Math.round(segments));
+  // A cyclic permutation is a rotation, so the winding stays outward-facing.
+  const toWorld = (x: number, y: number, z: number): Vec3 =>
+    axis === 'x' ? [z, x, y] : axis === 'y' ? [y, z, x] : [x, y, z];
+  const ringPoints: Vec3[][] = [];
+  const ringNormals: Vec3[][] = [];
+  ordered.forEach((ring, index) => {
+    const prev = ordered[Math.max(0, index - 1)];
+    const next = ordered[Math.min(ordered.length - 1, index + 1)];
+    const span = Math.max(1e-5, next.z - prev.z);
+    const drx = (next.rx - prev.rx) / span;
+    const dry = (next.ry - prev.ry) / span;
+    const dcx = ((next.cx ?? 0) - (prev.cx ?? 0)) / span;
+    const dcy = ((next.cy ?? 0) - (prev.cy ?? 0)) / span;
+    const points: Vec3[] = [];
+    const normals: Vec3[] = [];
+    for (let step = 0; step <= count; step += 1) {
+      const angle = (step / count) * Math.PI * 2;
+      const cos = Math.cos(angle);
+      const sin = Math.sin(angle);
+      const around: Vec3 = [-ring.rx * sin, ring.ry * cos, 0];
+      const along: Vec3 = [dcx + drx * cos, dcy + dry * sin, 1];
+      points.push([
+        (ring.cx ?? 0) + ring.rx * cos,
+        (ring.cy ?? 0) + ring.ry * sin,
+        ring.z,
+      ]);
+      normals.push(normal3(cross3(around, along)));
+    }
+    ringPoints.push(points);
+    ringNormals.push(normals);
+  });
+  for (let band = 0; band < ordered.length - 1; band += 1) {
+    for (let step = 0; step < count; step += 1) {
+      const a = ringPoints[band][step];
+      const b = ringPoints[band][step + 1];
+      const c = ringPoints[band + 1][step + 1];
+      const d = ringPoints[band + 1][step];
+      const na = ringNormals[band][step];
+      const nb = ringNormals[band][step + 1];
+      const nc = ringNormals[band + 1][step + 1];
+      const nd = ringNormals[band + 1][step];
+      pushTriangle(
+        soup,
+        [a, b, c].map(([x, y, z]) => toWorld(x, y, z)),
+        [na, nb, nc].map(([x, y, z]) => toWorld(x, y, z)),
+      );
+      pushTriangle(
+        soup,
+        [a, c, d].map(([x, y, z]) => toWorld(x, y, z)),
+        [na, nc, nd].map(([x, y, z]) => toWorld(x, y, z)),
+      );
+    }
+  }
+  // The ends, fanned to the ring's own centre: an open tube reads as a pipe cut
+  // off rather than as a body, and the flat cap catches the light like a face.
+  const first = ordered[0];
+  const last = ordered[ordered.length - 1];
+  const bottom = toWorld(first.cx ?? 0, first.cy ?? 0, first.z);
+  const bottomNormal = toWorld(0, 0, -1);
+  const top = toWorld(last.cx ?? 0, last.cy ?? 0, last.z);
+  const topNormal = toWorld(0, 0, 1);
+  const bottomRing = ringPoints[0].map(([x, y, z]) => toWorld(x, y, z));
+  const topRing = ringPoints[ordered.length - 1].map(([x, y, z]) => toWorld(x, y, z));
+  for (let step = 0; step < count; step += 1) {
+    pushTriangle(
+      soup,
+      [bottom, bottomRing[step + 1], bottomRing[step]],
+      [bottomNormal, bottomNormal, bottomNormal],
+    );
+    pushTriangle(
+      soup,
+      [top, topRing[step], topRing[step + 1]],
+      [topNormal, topNormal, topNormal],
+    );
+  }
+  if (mirrorX) {
+    for (let index = 0; index < soup.positions.length; index += 3) {
+      soup.positions[index] = -soup.positions[index];
+      soup.normals[index] = -soup.normals[index];
+    }
+    // Mirroring reverses the winding, so each triangle is reordered to keep its
+    // front face on the outside.
+    for (let index = 0; index < soup.positions.length; index += 9) {
+      for (let channel = 0; channel < 3; channel += 1) {
+        const second = soup.positions[index + 3 + channel];
+        soup.positions[index + 3 + channel] = soup.positions[index + 6 + channel];
+        soup.positions[index + 6 + channel] = second;
+        const normal = soup.normals[index + 3 + channel];
+        soup.normals[index + 3 + channel] = soup.normals[index + 6 + channel];
+        soup.normals[index + 6 + channel] = normal;
+      }
+    }
+  }
+  return soup;
+}
+
+/**
+ * A model made of lofts and chamfered boxes, with baked occlusion and a palette.
+ *
+ * This is the builder the drive page's props, fliers and monsters use, and it is
+ * the same idea the baked saloon follows: a shape with a real silhouette, a
+ * colour per part and a crease that is dark instead of bright. The boxes are
+ * still here because a plate, a strut or a roof bar genuinely is a box; what is
+ * new is that nothing that is round in life has to be built out of them.
+ *
+ * Occlusion is baked once per mesh: a vertex inside another part's bounds is
+ * darkened (a shoulder, a wheel against its strut), and a downward face is cut a
+ * little further. It is what hides the seams between the parts of one animal.
+ */
+export function detailedMesh(parts: readonly MeshShape[], bevel = 0.01): AircraftMesh {
+  const soups = parts.map((part) =>
+    part.shape === 'box'
+      ? boxSoup(part.center, part.size, part.bevel ?? bevel)
+      : loftsSoup(part.rings, part.segments ?? 12, part.axis ?? 'z', part.mirrorX ?? false),
+  );
+  const bounds = soups.map((soup) => {
+    const min: Vec3 = [Infinity, Infinity, Infinity];
+    const max: Vec3 = [-Infinity, -Infinity, -Infinity];
+    for (let index = 0; index < soup.positions.length; index += 3) {
+      for (let channel = 0; channel < 3; channel += 1) {
+        min[channel] = Math.min(min[channel], soup.positions[index + channel]);
+        max[channel] = Math.max(max[channel], soup.positions[index + channel]);
+      }
+    }
+    return { min, max };
+  });
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const shade: number[] = [];
+  const colours: number[] = [];
+  const ranges: MeshRange[] = [];
+  soups.forEach((soup, partIndex) => {
+    const start = positions.length / 3;
+    for (let index = 0; index < soup.positions.length; index += 3) {
+      const x = soup.positions[index];
+      const y = soup.positions[index + 1];
+      const z = soup.positions[index + 2];
+      positions.push(x, y, z);
+      const nx = soup.normals[index];
+      const ny = soup.normals[index + 1];
+      const nz = soup.normals[index + 2];
+      normals.push(nx, ny, nz);
+      let buried = 0;
+      bounds.forEach((box, other) => {
+        if (other === partIndex) {
+          return;
+        }
+        if (
+          x >= box.min[0] - AO_REACH &&
+          x <= box.max[0] + AO_REACH &&
+          y >= box.min[1] - AO_REACH &&
+          y <= box.max[1] + AO_REACH &&
+          z >= box.min[2] - AO_REACH &&
+          z <= box.max[2] + AO_REACH
+        ) {
+          buried += 1;
+        }
+      });
+      let occlusion = 1 - Math.min(0.5, buried * 0.22);
+      if (nz < -0.45) {
+        occlusion *= 0.8;
+      }
+      shade.push(Math.max(0.35, Math.min(1, occlusion)));
+    }
+    const count = positions.length / 3 - start;
+    const rgb = parts[partIndex].rgb ?? PALETTE_WHITE;
+    for (let vertex = 0; vertex < count; vertex += 1) {
+      colours.push(Math.round(rgb[0]), Math.round(rgb[1]), Math.round(rgb[2]));
+    }
+    ranges.push({ start, count });
+  });
+  const vertices = positions.length / 3;
+  return {
+    positions: new Float32Array(positions),
+    normals: new Float32Array(normals),
+    // Unwelded, so the index buffer is just the vertices in order: the builder
+    // emits no shared corner, which is what lets one draw call carry every face
+    // normal a loft gave it.
+    indices: Uint16Array.from({ length: vertices }, (_, index) => index),
+    shade: new Float32Array(shade),
+    colours: Uint8Array.from(colours),
+    ranges,
+  };
+}
+
+/**
+ * The room's flier, built the way the car is: a real aeroplane rather than four
+ * boxes.
+ *
+ * `AIRPLANE_PARTS` above is the world page's aeroplane and it stays cheap on
+ * purpose — an ADS-B dot is priced at ~26 px and there are dozens of them, so
+ * four boxes is the right answer there. A flier in a street room is one model,
+ * eleven metres across, close enough that a box reads as a crate with a wing
+ * glued on: this is the same trade the traffic car made when it was given the
+ * baked saloon, and the silhouette is what buys it — a tapering fuselage, wings
+ * with dihedral and sweep, a fin that steps back, a canopy, a spinner and a prop.
+ *
+ * Units are the wingspan again (x from -0.5 to 0.5), the nose is at -y and up is
+ * +z, so `planeModelMatrix` sizes it exactly as it sized the boxes and nothing
+ * about altitude, heading, pitch or bank had to move.
+ *
+ * The palette is a CONTRACT, not decoration: the airframe is white so the
+ * player's paint tints it (sky blue for you, orange for another driver), while
+ * glass, tyres and the prop keep their own dark shades under that same tint —
+ * which is why a plane can be any colour and still have a windscreen.
+ */
+const AIRFRAME: Rgb255 = [246, 246, 242];
+const GLASS: Rgb255 = [58, 74, 94];
+const METAL: Rgb255 = [196, 202, 210];
+const TYRE: Rgb255 = [34, 36, 42];
+const PROP: Rgb255 = [46, 48, 54];
+
+export const AEROPLANE_PARTS: readonly MeshShape[] = [
+  // The body: a loft along its own length, nose at -y. `rx` is the half height
+  // and `ry` the half width, because the cyclic `axis: 'y'` mapping turns the
+  // ring's local x into world z and local y into world x.
+  {
+    shape: 'loft',
+    axis: 'y',
+    segments: 14,
+    rgb: AIRFRAME,
+    rings: [
+      { z: -0.4, rx: 0.012, ry: 0.012 },
+      { z: -0.36, rx: 0.042, ry: 0.044, cx: 0.004 },
+      { z: -0.24, rx: 0.058, ry: 0.066, cx: 0.01 },
+      { z: -0.06, rx: 0.064, ry: 0.072, cx: 0.012 },
+      { z: 0.12, rx: 0.06, ry: 0.068, cx: 0.01 },
+      { z: 0.3, rx: 0.044, ry: 0.05, cx: 0.02 },
+      { z: 0.42, rx: 0.028, ry: 0.032, cx: 0.038 },
+      { z: 0.46, rx: 0.012, ry: 0.014, cx: 0.05 },
+    ],
+  },
+  // The spinner, a cone in front of the body.
+  {
+    shape: 'loft',
+    axis: 'y',
+    segments: 10,
+    rgb: METAL,
+    rings: [
+      { z: -0.46, rx: 0.004, ry: 0.004, cx: 0.006 },
+      { z: -0.43, rx: 0.02, ry: 0.02, cx: 0.006 },
+      { z: -0.4, rx: 0.03, ry: 0.03, cx: 0.006 },
+    ],
+  },
+  // Two blades, along z, because that is the axis a prop turns about here.
+  {
+    shape: 'loft',
+    segments: 8,
+    rgb: PROP,
+    rings: [
+      { z: -0.19, rx: 0.003, ry: 0.006, cy: -0.45 },
+      { z: -0.14, rx: 0.006, ry: 0.018, cy: -0.45 },
+      { z: 0.0, rx: 0.007, ry: 0.022, cy: -0.45 },
+      { z: 0.14, rx: 0.006, ry: 0.018, cy: -0.45 },
+      { z: 0.19, rx: 0.003, ry: 0.006, cy: -0.45 },
+    ],
+  },
+  // The canopy, on top of the body and tinted: the one part that says "cockpit"
+  // rather than "aeroplane shape".
+  {
+    shape: 'loft',
+    axis: 'y',
+    segments: 10,
+    rgb: GLASS,
+    rings: [
+      { z: -0.22, rx: 0.008, ry: 0.01, cx: 0.06 },
+      { z: -0.16, rx: 0.03, ry: 0.034, cx: 0.072 },
+      { z: -0.04, rx: 0.038, ry: 0.044, cx: 0.078 },
+      { z: 0.04, rx: 0.03, ry: 0.038, cx: 0.074 },
+      { z: 0.08, rx: 0.012, ry: 0.018, cx: 0.066 },
+    ],
+  },
+  // The wings: chord, thickness, sweep and dihedral are all in the rings, and
+  // the left panel is this one mirrored rather than written twice.
+  {
+    shape: 'loft',
+    axis: 'x',
+    segments: 10,
+    rgb: AIRFRAME,
+    rings: [
+      { z: 0.03, rx: 0.115, ry: 0.024, cx: -0.02, cy: -0.004 },
+      { z: 0.18, rx: 0.108, ry: 0.02, cx: -0.012, cy: 0.006 },
+      { z: 0.32, rx: 0.092, ry: 0.016, cx: 0.0, cy: 0.018 },
+      { z: 0.43, rx: 0.07, ry: 0.011, cx: 0.016, cy: 0.03 },
+      { z: 0.49, rx: 0.04, ry: 0.007, cx: 0.03, cy: 0.04 },
+      { z: 0.5, rx: 0.012, ry: 0.003, cx: 0.036, cy: 0.043 },
+    ],
+  },
+  {
+    shape: 'loft',
+    axis: 'x',
+    segments: 10,
+    rgb: AIRFRAME,
+    mirrorX: true,
+    rings: [
+      { z: 0.03, rx: 0.115, ry: 0.024, cx: -0.02, cy: -0.004 },
+      { z: 0.18, rx: 0.108, ry: 0.02, cx: -0.012, cy: 0.006 },
+      { z: 0.32, rx: 0.092, ry: 0.016, cx: 0.0, cy: 0.018 },
+      { z: 0.43, rx: 0.07, ry: 0.011, cx: 0.016, cy: 0.03 },
+      { z: 0.49, rx: 0.04, ry: 0.007, cx: 0.03, cy: 0.04 },
+      { z: 0.5, rx: 0.012, ry: 0.003, cx: 0.036, cy: 0.043 },
+    ],
+  },
+  // The tailplane, and its mirror.
+  {
+    shape: 'loft',
+    axis: 'x',
+    segments: 8,
+    rgb: AIRFRAME,
+    rings: [
+      { z: 0.02, rx: 0.052, ry: 0.01, cx: 0.415, cy: 0.052 },
+      { z: 0.11, rx: 0.046, ry: 0.008, cx: 0.428, cy: 0.06 },
+      { z: 0.18, rx: 0.03, ry: 0.006, cx: 0.442, cy: 0.066 },
+      { z: 0.2, rx: 0.01, ry: 0.003, cx: 0.45, cy: 0.069 },
+    ],
+  },
+  {
+    shape: 'loft',
+    axis: 'x',
+    segments: 8,
+    rgb: AIRFRAME,
+    mirrorX: true,
+    rings: [
+      { z: 0.02, rx: 0.052, ry: 0.01, cx: 0.415, cy: 0.052 },
+      { z: 0.11, rx: 0.046, ry: 0.008, cx: 0.428, cy: 0.06 },
+      { z: 0.18, rx: 0.03, ry: 0.006, cx: 0.442, cy: 0.066 },
+      { z: 0.2, rx: 0.01, ry: 0.003, cx: 0.45, cy: 0.069 },
+    ],
+  },
+  // The fin: a lofted plate, sweeping back as it rises.
+  {
+    shape: 'loft',
+    segments: 8,
+    rgb: AIRFRAME,
+    rings: [
+      { z: 0.05, rx: 0.013, ry: 0.07, cy: 0.4 },
+      { z: 0.15, rx: 0.011, ry: 0.062, cy: 0.418 },
+      { z: 0.24, rx: 0.008, ry: 0.045, cy: 0.438 },
+      { z: 0.3, rx: 0.004, ry: 0.024, cy: 0.452 },
+    ],
+  },
+  // Wheels and struts: a flier that comes down looks like a plane on its gear
+  // rather than a hull resting on nothing.
+  {
+    shape: 'loft',
+    axis: 'x',
+    segments: 9,
+    rgb: TYRE,
+    rings: [
+      { z: -0.012, rx: 0.026, ry: 0.026, cx: -0.24, cy: -0.075 },
+      { z: 0.012, rx: 0.026, ry: 0.026, cx: -0.24, cy: -0.075 },
+    ],
+  },
+  {
+    shape: 'loft',
+    axis: 'x',
+    segments: 9,
+    rgb: TYRE,
+    rings: [
+      { z: 0.132, rx: 0.03, ry: 0.03, cx: 0.02, cy: -0.08 },
+      { z: 0.158, rx: 0.03, ry: 0.03, cx: 0.02, cy: -0.08 },
+    ],
+  },
+  {
+    shape: 'loft',
+    axis: 'x',
+    segments: 9,
+    rgb: TYRE,
+    mirrorX: true,
+    rings: [
+      { z: 0.132, rx: 0.03, ry: 0.03, cx: 0.02, cy: -0.08 },
+      { z: 0.158, rx: 0.03, ry: 0.03, cx: 0.02, cy: -0.08 },
+    ],
+  },
+  { shape: 'box', center: [0, -0.26, -0.045], size: [0.018, 0.02, 0.075], rgb: METAL },
+  { shape: 'box', center: [0.145, 0.02, -0.055], size: [0.02, 0.024, 0.07], rgb: METAL },
+  { shape: 'box', center: [-0.145, 0.02, -0.055], size: [0.02, 0.024, 0.07], rgb: METAL },
+];
+
+/** The detailed aeroplane above, beveled and palette-shaded. */
+export function detailedAirplaneMesh(): AircraftMesh {
+  return detailedMesh(AEROPLANE_PARTS, 0.008);
+}
 
 /** A column-major 4x4, which is what WebGL's `uniformMatrix4fv` reads. */
 export type Mat4 = Float32Array;

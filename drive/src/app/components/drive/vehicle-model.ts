@@ -18,9 +18,10 @@
 import type { TrafficTone } from '../../services/city-drive.util';
 import type { AircraftMesh, Mat4 } from '../world-view/aircraft-model';
 import {
-  AIRPLANE_PARTS,
   aircraftModelMatrix,
   beveledAircraftMesh,
+  detailedAirplaneMesh,
+  detailedMesh,
   mat4Multiply,
   mat4RotationY,
   mat4RotationZ,
@@ -241,9 +242,17 @@ export function vehicleLengthMetres(): number {
  */
 export const PLANE_SPAN_M = 11;
 
-/** The flier's mesh: the same four-box aeroplane the world page draws. */
+/**
+ * The flier's mesh: a lofted aeroplane with a palette, not the four boxes the
+ * world page draws.
+ *
+ * The world page's aeroplane stays cheap on purpose (an ADS-B dot is 26 px and
+ * there are dozens); a room's flier is ONE model eleven metres across, which is
+ * the same argument that gave the traffic a baked saloon instead of a crate.
+ * See `AEROPLANE_PARTS` for the shape and the palette contract.
+ */
 export function planeMesh(): AircraftMesh {
-  return beveledAircraftMesh(AIRPLANE_PARTS, 0.025);
+  return detailedAirplaneMesh();
 }
 
 export interface PlanePlacement {
@@ -352,6 +361,15 @@ export function vehicleModelMatrix(placement: VehiclePlacement): Mat4 {
 
 type Rgb = [number, number, number];
 
+/**
+ * The `uColor` a mesh whose palette IS its colour is drawn with.
+ *
+ * The shader multiplies the two, so a model that carries absolute colours (a
+ * hydrant's red and its silver bonnet, a monster's hide and its plates) must be
+ * handed white or every part would be multiplied by a tint chosen elsewhere.
+ */
+export const PALETTE_WHITE: Rgb = [1, 1, 1];
+
 /** The colours the flat dot already used, so a car and its dot mean one thing. */
 const SELF_RGB: Rgb = [56, 189, 248];
 const OTHER_RGB: Rgb = [249, 115, 22];
@@ -392,16 +410,27 @@ export function trafficColor(tone: TrafficTone): Rgb {
 /**
  * The roof bar a police car wears, in the same units as the car's own length.
  *
- * One box across the cabin roof: at this size it is the only part that reads,
- * and it is drawn as its own mesh so it can strobe red and blue while the body
- * stays one colour.
+ * A LENS rather than a brick: a loft along the roof with a rounded section and
+ * slightly domed ends, so the strobe slides across a cylinder the way a light
+ * bar does instead of lighting one flat face at a time. It is still its own
+ * mesh, because it has to strobe while the body stays one colour.
  */
-const POLICE_LIGHT_PARTS: readonly BoxPart[] = [
-  { center: [0, 0.06, 0.405], size: [0.36, 0.13, 0.06] },
+const POLICE_LIGHT_PARTS = [
+  {
+    shape: 'loft' as const,
+    axis: 'x' as const,
+    segments: 10,
+    rings: [
+      { z: -0.18, rx: 0.05, ry: 0.028, cx: 0.06, cy: 0.405 },
+      { z: -0.15, rx: 0.058, ry: 0.034, cx: 0.06, cy: 0.405 },
+      { z: 0.15, rx: 0.058, ry: 0.034, cx: 0.06, cy: 0.405 },
+      { z: 0.18, rx: 0.05, ry: 0.028, cx: 0.06, cy: 0.405 },
+    ],
+  },
 ];
 
 export function policeLightMesh(): AircraftMesh {
-  return beveledAircraftMesh(POLICE_LIGHT_PARTS, 0.01);
+  return detailedMesh(POLICE_LIGHT_PARTS, 0.01);
 }
 
 /** How long each colour holds before the other takes the bar. */
