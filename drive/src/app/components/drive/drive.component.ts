@@ -512,6 +512,19 @@ function carBodyPoints(
  */
 /** The basemap's own extrusions, by the id OpenFreeMap's `liberty` style uses. */
 const BASEMAP_BUILDING_LAYER = 'building-3d';
+
+/**
+ * How far a building's corners are rounded, in metres.
+ *
+ * The walls are MapLibre's extrusions, not meshes of ours, so the chamfer every
+ * generated model got (`detailedMesh`) has exactly one equivalent in this style
+ * and this is it — `fill-extrusion-rounded-corner-distance`, metres, layout.
+ * It earns its keep because light does not catch a corner the way it catches a
+ * face: the vertical gradient runs down a flat wall and stops dead at the
+ * arris, so a square block reads as a cut-out. A metre of rounding gives that
+ * edge a surface without turning a building into a dome.
+ */
+const BUILDING_CHAMFER_M = 0.9;
 const BASEMAP_ROOF_LAYER = 'drive-basemap-roofs';
 const OVERTURE_BUILDING_LAYER = `${OVERTURE_SOURCE_ID}-buildings`;
 const OVERTURE_ROOF_LAYER = 'drive-overture-roofs';
@@ -4761,6 +4774,35 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   }
 
   /**
+   * The one geometric detail an extrusion has: a chamfer on every corner.
+   *
+   * The caps are their own layers (`addBasemapRoof`, the civic roofs and the
+   * Overture roofs), so they are rounded with the walls — otherwise a block
+   * wears square shoulders over chamfered corners and the seam shows from
+   * above. Every layer is skipped when absent: this runs on each hour change
+   * too, where a street with no Overture or civic data still has walls.
+   */
+  private chamferBuildingCorners(map: maplibregl.Map): void {
+    const walls = [
+      BASEMAP_BUILDING_LAYER,
+      FACADE_VARIETY_LAYER_ID,
+      OVERTURE_BUILDING_LAYER,
+      ...CIVIC_KINDS.map((kind) => civicLayerId(kind)),
+    ];
+    const caps = [BASEMAP_ROOF_LAYER, OVERTURE_ROOF_LAYER, CIVIC_ROOF_LAYER];
+    for (const id of [...walls, ...caps]) {
+      if (!map.getLayer(id)) {
+        continue;
+      }
+      try {
+        map.setLayoutProperty(id, 'fill-extrusion-rounded-corner-distance', BUILDING_CHAMFER_M);
+      } catch {
+        // A style spec without the property is square corners, not a broken page.
+      }
+    }
+  }
+
+  /**
    * Paint the buildings a driver can read from the road.
    *
    * One `fill-extrusion` layer per KIND, because a pattern cannot be
@@ -4956,6 +4998,9 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       map.setPaintProperty(OVERTURE_BUILDING_LAYER, 'fill-extrusion-height', BUILDING_HEIGHT);
       map.setPaintProperty(OVERTURE_BUILDING_LAYER, 'fill-extrusion-vertical-gradient', true);
     }
+    // After the walls have been given their stone, and again on every hour: a
+    // layer that arrives with a re-read street gets the same chamfer.
+    this.chamferBuildingCorners(map);
     if (map.getLayer(LAMP_GLOW_LAYER)) {
       map.setPaintProperty(LAMP_GLOW_LAYER, 'circle-opacity', [
         'case',
@@ -5405,6 +5450,8 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     this.addCivicLayers(map);
     // The other half of the basemap's buildings, in a second stone.
     this.addFacadeVariety(map);
+    // And every corner of them rounded, once the layers are all there.
+    this.chamferBuildingCorners(map);
 
     const beforeBuildings = map.getLayer(building) ? building : undefined;
     // The ground first: a park is green under its own trees, and under the
