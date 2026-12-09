@@ -131,6 +131,9 @@ jobs:
       - name: The car is one silhouette at the inspection zoom
         run: node scripts/inspect-check.mjs --out inspect-check.png
 
+      - name: A fast car leaves a crest
+        run: node scripts/hill-check.mjs
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -144,11 +147,13 @@ jobs:
     # it is the SAME script a person runs by hand — so what CI proves is what
     # was checked: build, ship, install, then the deployed host's own contract.
     #
-    # Without DEPLOY_SSH_KEY (a fork, or a repository that has not set it up)
-    # this is a SKIP with a notice, never a red build: not being able to deploy
-    # is not a failed test. DEPLOY_HOST, DEPLOY_USER and SITE_ADDRESS are
-    # repository VARIABLES; the key is the only secret.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Only THIS repository deploys: a fork's main is not the production box, so
+    # the job does not run there (skipped, not failed). Here, a missing
+    # DEPLOY_SSH_KEY is an ERROR, not a notice — a green run that quietly
+    # skipped the deploy is how a push came to be believed live while prod still
+    # served the old bundle (measured 2026-12-09). DEPLOY_HOST, DEPLOY_USER and
+    # SITE_ADDRESS are repository VARIABLES; the key is the only secret.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'DerekJLeggett/thedorey-drive'
     needs: page
     runs-on: ubuntu-latest
     concurrency:
@@ -176,8 +181,8 @@ jobs:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
         run: |
           if [ -z "${DEPLOY_SSH_KEY:-}" ]; then
-            echo "::notice title=Deploy::DEPLOY_SSH_KEY is not set — this push was not deployed."
-            exit 0
+            echo "::error title=Deploy::DEPLOY_SSH_KEY is not set — this push was NOT deployed. Set the secret (see README) or run deploy.mjs by hand."
+            exit 1
           fi
           install -m 600 /dev/null "$DEPLOY_KEY"
           printf '%s\n' "$DEPLOY_SSH_KEY" > "$DEPLOY_KEY"

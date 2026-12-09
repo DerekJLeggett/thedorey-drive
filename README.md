@@ -52,7 +52,8 @@ answers four things besides files:
   that service is refused — measured 2026-12-06, the first roam from a browser
   logged `…/s2/favicons… blocked by CORS policy` — so a brand logo in the inset
   legend would be a broken image on every page. The shell could fetch it itself;
-  a page cannot.
+  a page cannot. Sixty reads a minute per caller, and past that a 429 with
+  `Retry-After`: a favicon is not worth an unbounded loop.
 - `GET /room/status` → who is in the hosted room before joining it
   (`{room, players, route, tick}`, no resume token). The socket itself is
   `GET /room`, below.
@@ -93,6 +94,12 @@ socket).
 For the contract itself, `node scripts/smoke-host.mjs` starts the built host on
 `127.0.0.1:8095` with no key and runs the same questions CI's smoke step does
 (`PORT` overrides the port). It needs a build in `drive/dist` first.
+
+`node scripts/hill-check.mjs` drives the BUILT page up Russian Hill with **W**
+held and fails unless the HUD reports the car airborne. It is the check that
+catches what a unit test cannot: the map's terrain data repeats a height for
+several frames and then jumps, so a crest can be invisible frame to frame. CI
+runs it beside the close-up model check, on the same build.
 
 The room's numbers are locked separately: `node scripts/check-room-rules.mjs`
 compares `host/room.mjs` with `host/room-rules.lock.json`, the 103 constants it
@@ -627,16 +634,18 @@ Either way the deployed check asks `/api/az511/status` for `configured: true`,
 reads the feed once, says so loudly if AZ 511 refuses the key, and fails the
 deploy if the key ever appears in a response.
 
-Every push to `main` deploys itself: the `deploy` job runs this same script once
-the page and host tests pass. It needs `DEPLOY_SSH_KEY` as a repository secret
-(the private key that can log in as `DEPLOY_USER`), and `DEPLOY_HOST`,
-`DEPLOY_USER` and `SITE_ADDRESS` as repository variables. Without the secret the
-job reports a notice and skips, because not being able to deploy is not a
-failed test.
+Every push to `main` of this repository deploys itself: the `deploy` job runs
+this same script once the page and host tests pass. It needs `DEPLOY_SSH_KEY`
+as a repository secret (the private key that can log in as `DEPLOY_USER`), and
+`DEPLOY_HOST`, `DEPLOY_USER` and `SITE_ADDRESS` as repository variables. **A
+missing secret fails the job** — a green run that silently skipped the deploy is
+how a push came to be believed live while production still served the old
+bundle (measured 2026-12-09). A fork's push does not run the job at all, so its
+main stays green.
 
-Set them once, under **Settings → Secrets and variables → Actions** (a private
-repository's runs are not readable without a token, so the skip is silent from
-the outside):
+Set them once, under **Settings → Secrets and variables → Actions** (a failed
+run's log needs a token to read, which is why the missing-secret step also
+prints an `::error` annotation):
 
 ```bash
 gh secret set DEPLOY_SSH_KEY < ~/.ssh/LightsailDefaultKey-us-west-2.pem

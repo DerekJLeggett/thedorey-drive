@@ -158,6 +158,21 @@ try {
     return answer.status === 403 ? undefined : `status ${answer.status}, expected 403`;
   });
 
+  await step('the logo proxy has a per-caller budget', async () => {
+    let limited = null;
+    for (let attempt = 0; attempt < 80; attempt += 1) {
+      const answer = await get('/api/logo?url=https%3A%2F%2Fexample.com%2F');
+      if (answer.status === 429) {
+        limited = answer;
+        break;
+      }
+      if (answer.status !== 403) {
+        return `read ${attempt} answered ${answer.status}, expected 403 or 429`;
+      }
+    }
+    return limited ? undefined : '80 refused logo reads were all accepted';
+  });
+
   await step('the page, its worker and the drive route all serve', async () => {
     for (const path of ['/', '/maplibre/maplibre-gl-worker.mjs', '/drive']) {
       const answer = await get(path);

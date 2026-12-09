@@ -112,6 +112,35 @@ const MIME = new Map(Object.entries({
 /** The logo service, and only it: a host and a path, both compared literally. */
 const LOGO_HOST = 'www.google.com';
 const LOGO_PATH = '/s2/favicons';
+/**
+ * The favicon proxy is the one route that makes THIS host spend a third
+ * party's bandwidth, so it is the one route with a budget: sixty reads a minute
+ * per caller. A page needs a handful — one per brand in the inset legend — and
+ * a loop needs the answer to stop. The budget is counted before the allowlist
+ * is checked, so a scan that is refused still costs its caller a slot.
+ */
+const LOGO_LIMIT = 60;
+const LOGO_WINDOW_MS = 60_000;
+const logoBudgets = new Map();
+
+function logoBudget(ip) {
+  const now = Date.now();
+  const row = logoBudgets.get(ip);
+  if (!row || row.resetAt <= now) {
+    if (logoBudgets.size > 5_000) {
+      for (const [key, value] of logoBudgets) {
+        if (value.resetAt <= now) logoBudgets.delete(key);
+      }
+    }
+    logoBudgets.set(ip, { count: 1, resetAt: now + LOGO_WINDOW_MS });
+    return { ok: true, retryAfter: 0 };
+  }
+  if (row.count >= LOGO_LIMIT) {
+    return { ok: false, retryAfter: Math.max(1, Math.ceil((row.resetAt - now) / 1_000)) };
+  }
+  row.count += 1;
+  return { ok: true, retryAfter: 0 };
+}
 
 const send = (res, status, type, body) => {
   res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store' });
@@ -169,6 +198,15 @@ const configScript = (roomUrl) => {
 };
 
 async function proxyLogo(request, response) {
+  const budget = logoBudget(clientIp(request));
+  if (!budget.ok) {
+    response.writeHead(429, {
+      'content-type': 'text/plain; charset=utf-8',
+      'cache-control': 'no-store',
+      'retry-after': String(budget.retryAfter),
+    });
+    return response.end('too many logos');
+  }
   const raw = new URL(request.url ?? '/', `http://${request.headers.host ?? HOST}`).searchParams.get('url');
   if (!raw) {
     return send(response, 400, 'text/plain; charset=utf-8', 'no url');
