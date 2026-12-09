@@ -61,8 +61,15 @@ export interface DriveBackend {
   az511Signs(): Promise<Az511MessageSign[] | null>;
   az511Alerts(): Promise<Az511Alert[] | null>;
 
-  /** The streets this drive has roamed, as the last writer left them. */
-  roadsGet(): Promise<string | null>;
+  /**
+   * The streets this drive has roamed, as the last writer left them.
+   *
+   * A host may also keep PREBUILT streets for named corners (see
+   * `host/prebuilt-roads.json`): asking for the corner the page opens on costs
+   * one small read and saves the first press a minute with a public service.
+   * The shell ignores the corner — its own store is the answer.
+   */
+  roadsGet(corner?: { lat: number; lon: number }): Promise<string | null>;
   roadsSet(roads: string): Promise<boolean>;
 }
 
@@ -221,11 +228,39 @@ export class BrowserDriveBackend implements DriveBackend {
     return this.config.apiBase ? this.getJson<Az511Alert[]>('/az511/alerts') : Promise.resolve(null);
   }
 
-  async roadsGet(): Promise<string | null> {
+  /**
+   * This browser's streets, plus the host's prebuilt ones for `corner`.
+   *
+   * The prebuilt read is best-effort and short: a host that is restarting, a
+   * page opened offline, or a corner with no prebuilt street all fall back to
+   * the browser's own store, which is what the page drove before there was a
+   * host. The two lists are merged by the page, not here, because the cap and
+   * the freshness rule are the page's.
+   */
+  async roadsGet(corner?: { lat: number; lon: number }): Promise<string | null> {
+    let local: string | null = null;
     try {
-      return localStorage.getItem(DRIVE_ROADS_KEY);
+      local = localStorage.getItem(DRIVE_ROADS_KEY);
     } catch {
-      return null;
+      local = null;
+    }
+    if (!this.config.apiBase || !corner) {
+      return local;
+    }
+    try {
+      const query = `lat=${corner.lat}&lon=${corner.lon}`;
+      const response = await fetch(`${this.config.apiBase}/roads?${query}`, {
+        headers: { accept: 'application/json' },
+        signal: AbortSignal.timeout(4_000),
+      });
+      if (!response.ok) {
+        return local;
+      }
+      const body = (await response.json()) as { roads?: unknown };
+      return JSON.stringify(Array.isArray(body.roads) ? body.roads : []);
+    } catch {
+      // A prebuilt street is an optimisation, never a reason a page cannot open.
+      return local;
     }
   }
 

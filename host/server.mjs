@@ -44,6 +44,7 @@
 import { feed as az511Feed, status as az511Status } from './az511.mjs';
 import { newPlayerKey, playerCookie, playerKeyOf } from './identity.mjs';
 import { leaderboardBody, leaderboardHtml } from './leaderboard.mjs';
+import { loadRoadStore, prebuiltAt } from './roads.mjs';
 import { RoomHub, attachRoom } from './room.mjs';
 import { StatsStore } from './stats.mjs';
 import { createReadStream, existsSync, statSync } from 'node:fs';
@@ -87,6 +88,16 @@ const ROOM_HUB = ROOM_ENABLED && !ROOM ? new RoomHub({ stats: STATS }) : null;
  * `DRIVE_LOG=0` silences it for an operator who wants the banner only.
  */
 const LOG_REQUESTS = String(process.env.DRIVE_LOG ?? '1') !== '0';
+/**
+ * The prebuilt streets, read once at startup.
+ *
+ * The default sits beside this file, so a bare `node server.mjs` and a deploy
+ * that copies `host/` both find it; `DRIVE_ROADS_FILE` is for an operator with
+ * streets somewhere else. A missing or unreadable file is an empty store — a
+ * page that waits for Overpass, which is what it did before this existed.
+ */
+const ROADS_FILE = (process.env.DRIVE_ROADS_FILE ?? join(HERE, 'prebuilt-roads.json')).trim();
+const ROADS = loadRoadStore(ROADS_FILE);
 
 const MIME = new Map(Object.entries({
   '.html': 'text/html; charset=utf-8',
@@ -444,6 +455,23 @@ const server = createServer(async (request, response) => {
     return send(response, 404, 'application/json; charset=utf-8', JSON.stringify({
       error: `no AZ 511 feed named ${kind}`,
     }));
+  }
+  // The named corners this host already has, so the first press there is a
+  // drive instead of a minute on a public service. READ-ONLY by design: the
+  // store ships with the host and an anonymous write would let one visitor
+  // choose every other visitor's street (see `roads.mjs`).
+  if (pathname === '/api/roads') {
+    const latText = url.searchParams.get('lat');
+    const lonText = url.searchParams.get('lon');
+    const lat = latText === null ? NaN : Number(latText);
+    const lon = lonText === null ? NaN : Number(lonText);
+    const rows = prebuiltAt(ROADS, lat, lon);
+    // A short public cache: the store changes on a deploy, not per request.
+    response.writeHead(200, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'public, max-age=300',
+    });
+    return response.end(JSON.stringify({ roads: rows }));
   }
   if (pathname === '/api/logo') {
     return proxyLogo(request, response);

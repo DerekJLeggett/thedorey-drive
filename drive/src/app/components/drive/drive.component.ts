@@ -67,6 +67,7 @@ import {
   haversineMetres,
   hopLine,
   integrateAltitude,
+  mergeByKey,
   integrateSpeed,
   placeText,
   reasonText,
@@ -5095,6 +5096,11 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
    * the browser's own store AND the one-time migration source — a browser that
    * has streets where the box holds none adopts its list onto the box once.
    * A shell that cannot answer (`null`) leaves the browser's list alone.
+   *
+   * The corner the page opens on is asked for too: a host that ships prebuilt
+   * streets answers in one small read, so the first press at a named city is a
+   * drive rather than a minute on a public service. Everything merges into the
+   * one list the page draws and the roam looks up.
    */
   private async loadStoredRoads(): Promise<void> {
     const local = this.readLocalRoads();
@@ -5105,17 +5111,13 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     }
     let stored: string | null = null;
     try {
-              stored = await this.backend.roadsGet();
+      const corner = this.readLastCorner() ?? PRESETS[0];
+      stored = await this.backend.roadsGet(corner);
     } catch {
       stored = null;
     }
-    if (stored === null) {
-      this.savedRoads = local;
-      this.publishSavedRoads();
-      return;
-    }
     const rows = parseSavedRoads(stored);
-    this.savedRoads = rows.length || !local.length ? rows : local;
+    this.savedRoads = mergeByKey(rows, local, FREE_ROAM.savedMax);
     this.publishSavedRoads();
     if (!rows.length && local.length) {
       // The browser's streets are the only copy on a box that has never been

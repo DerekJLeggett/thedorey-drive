@@ -692,7 +692,28 @@ Overpass (OpenStreetMap road geometry), Open-Meteo (weather), OpenFreeMap
 (vector tiles and style), AWS Open Data terrain, Natural Earth, Mapillary's
 graph API (with the visitor's own token, saved in this browser) and Google's
 avatar CDN all answer a browser directly with permissive CORS — no proxy, no
-key of ours. Saved streets are in `localStorage`, per browser.
+key of ours.
+
+**Streets are saved twice, so a first press is not a minute on a public
+service.** This browser's own reads are in `localStorage`; the named cities the
+page offers are PREBUILT into `host/prebuilt-roads.json` and served read-only at
+`/api/roads?lat=&lon=`, so a fresh browser, a phone or a kiosk drives a preset corner
+without waiting for Overpass. The file is the page's own shape, built by the
+page itself:
+
+```bash
+node scripts/prebuild-roads.mjs                      # every named city
+node scripts/prebuild-roads.mjs --cities Phoenix,Tokyo
+```
+
+A served street is stamped current, so pressing a prebuilt city drives it and
+no longer asks Overpass at all — keeping the store current is what the script is
+for, and “Read this street again” still asks the map on demand. A city the
+service cannot answer is left out of the store and the corner waits for Overpass
+exactly as before; the host's rows and this browser's are merged by corner, the
+newer copy winning. Nothing writes the store but that script — an unauthenticated
+write would let one visitor pick every other visitor's street.
+`DRIVE_ROADS_FILE` names a different store.
 
 Overpass is asked of several mirrors at once with a per-attempt deadline (the
 public service is regularly at capacity), and the query's grammar matters:

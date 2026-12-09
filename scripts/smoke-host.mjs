@@ -115,6 +115,26 @@ try {
     throw new Error(`the host did not answer on ${base}\n${serverLog.trim()}`);
   }
 
+  await step('the prebuilt streets answer by corner', async () => {
+    const answer = await get('/api/roads?lat=33.4484&lon=-112.074');
+    if (answer.status !== 200) return `answered ${answer.status}`;
+    if (!String(answer.headers['content-type'] ?? '').includes('application/json')) {
+      return 'not JSON';
+    }
+    let body;
+    try {
+      body = JSON.parse(answer.body);
+    } catch {
+      return 'the body is not JSON';
+    }
+    if (!Array.isArray(body.roads)) return 'no roads array';
+    // The store may legitimately be empty (nothing prebuilt), but the shape is
+    // the contract: a corner with no street is an empty list, never a 404.
+    if (body.roads.some((row) => typeof row.key !== 'string' || !Array.isArray(row.road?.points))) {
+      return 'a row is not a saved street';
+    }
+    return undefined;
+  });
   await step('/health says ok', async () => {
     const answer = await get('/health');
     return answer.status === 200 && answer.body.includes('"ok":true')

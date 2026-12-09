@@ -973,3 +973,27 @@ export function credentialLine(status: MapillaryStatus | null): CredentialLine {
       };
   }
 }
+
+/**
+ * Two stores of the same rows as one list: one per key, the newer copy wins.
+ *
+ * A street can come from the host (prebuilt, or the box's own document) and
+ * from this browser, and a page that kept only whichever list it read last
+ * either ignored the host's copy or threw away today's read. The cap is the
+ * caller's, because it is the store's rule rather than this merge's.
+ */
+export function mergeByKey<T extends { key: string; atMs: number }>(
+  first: readonly T[],
+  second: readonly T[],
+  max: number,
+): T[] {
+  const byKey = new Map<string, T>();
+  for (const row of [...first, ...second]) {
+    const kept = byKey.get(row.key);
+    if (!kept || row.atMs > kept.atMs) {
+      byKey.set(row.key, row);
+    }
+  }
+  return [...byKey.values()].sort((a, b) => b.atMs - a.atMs).slice(0, max);
+}
+
