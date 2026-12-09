@@ -18,6 +18,11 @@
  * blocks around it, which can hold a software-rendered main thread for seconds
  * and turn a crest into a timeout (measured 2026-12-09).
  *
+ * For the same reason the drive is CLOCKED: the page's own `tick` is called at
+ * 60 Hz instead of waiting for requestAnimationFrame. It is the same frame the
+ * browser runs — throttle, collision, the hill step and the HUD — without a
+ * GPU-less runner's paint time between frames.
+ *
  *   node scripts/hill-check.mjs                 # serves on 127.0.0.1:4301
  *   node scripts/hill-check.mjs --base http://127.0.0.1:4300
  *
@@ -169,22 +174,6 @@ const HILL_CREST = () => {
   return { ready: true };
 };
 
-/** What the page believes about the car, in its own signals. */
-const READ = () => {
-  const component = window.ng?.getComponent(document.querySelector('app-drive'));
-  if (!component) {
-    return null;
-  }
-  return {
-    running: component.running(),
-    speed: Math.round(component.speed()),
-    airborne: component.hillAir.airborne,
-    altitudeM: Math.round(component.hillAltitude() * 100) / 100,
-    groundM: component.hillAir.groundM,
-    air: component.hopText(),
-  };
-};
-
 let browser = null;
 try {
   await startServer();
@@ -223,35 +212,50 @@ try {
   await page.waitForTimeout(12_000);
 
   await page.evaluate(HILL_CREST);
-  await page.evaluate(() => {
+  const { peak, last } = await page.evaluate((steps) => {
     const component = window.ng.getComponent(document.querySelector('app-drive'));
     component.speed.set(58);
     component.running.set(true);
     component.hold('throttle', true);
-  });
-
-  let peak = { altitudeM: 0, airborne: false, air: null };
-  const startedAt = Date.now();
-  const deadline = startedAt + 40_000;
-  let last = null;
-  while (Date.now() < deadline) {
-    await page.waitForTimeout(100);
-    // A frame that builds blocks can block the page for seconds; a read that
-    // cannot answer is not a failed crest, it is a frame still being painted.
-    last = await Promise.race([
-      page.evaluate(READ),
-      new Promise((resolve) => setTimeout(() => resolve(null), 3_000)),
-    ]);
-    if (last && last.altitudeM > peak.altitudeM) peak = last;
-    if (last?.air) break;
-    // A car that has stopped on the flat is not going to meet a crest.
-    if (last && last.speed === 0 && last.altitudeM === 0 && Date.now() - startedAt > 5_000) break;
-  }
-  await page.evaluate(() => {
-    const component = window.ng.getComponent(document.querySelector('app-drive'));
+    // A GPU-less runner paints a frame in seconds, so a free-running page spends
+    // the check waiting on pictures it never reads. Clock the SAME tick the
+    // browser calls, at 60 Hz, and leave the painting out of the loop.
+    if (component.raf) {
+      cancelAnimationFrame(component.raf);
+      component.raf = 0;
+    }
+    let at = performance.now();
+    let peak = null;
+    for (let frame = 0; frame < steps; frame += 1) {
+      at += 1000 / 60;
+      component.tick(at);
+      if (component.raf) {
+        cancelAnimationFrame(component.raf);
+        component.raf = 0;
+      }
+      if (component.hopText() && (!peak || component.hillAltitude() > peak.altitudeM)) {
+        peak = {
+          airborne: component.hillAir.airborne,
+          altitudeM: Math.round(component.hillAltitude() * 100) / 100,
+          air: component.hopText(),
+          speed: Math.round(component.speed()),
+        };
+      }
+      if (peak && peak.altitudeM >= 1) break;
+    }
     component.hold('throttle', false);
     component.running.set(false);
-  });
+    return {
+      peak,
+      last: {
+        speed: Math.round(component.speed()),
+        airborne: component.hillAir.airborne,
+        altitudeM: Math.round(component.hillAltitude() * 100) / 100,
+        groundM: component.hillAir.groundM,
+        air: component.hopText(),
+      },
+    };
+  }, 240);
 
   console.log('hill-check', JSON.stringify({ peak, last }));
   if (!peak.air || !peak.airborne || peak.altitudeM < 1) {
