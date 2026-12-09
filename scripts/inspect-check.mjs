@@ -457,7 +457,14 @@ try {
     );
   }
 } catch (error) {
-  console.error('inspect-check: error:', error?.message ?? error);
+  const message = String(error?.message ?? error);
+  console.error('inspect-check: error:', message);
+  // A job's log needs an admin token to read, while a check-run annotation is
+  // public — so the reason is said in the one place a red build can be read
+  // from without one.
+  if (process.env.GITHUB_ACTIONS) {
+    console.log(`::error title=inspect-check::${message.replace(/\r?\n/g, ' ').slice(0, 900)}`);
+  }
   process.exitCode = 2;
 } finally {
   if (browser) await browser.close();
