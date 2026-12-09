@@ -14,6 +14,7 @@
  *
  *   - enough of them (a fragment leaves only a handful),
  *   - ONE connected component holds almost all of them (a fragment is several),
+ *     after bridging the car's own dark trim, which is not a gap in the paint,
  *   - that component is car-sized on screen.
  *
  * It decodes the PNG in the same browser rather than shipping an image library.
@@ -184,43 +185,91 @@ async function measure(browser, png) {
       const { data } = context.getImageData(cropX, cropY, cropWidth, cropHeight);
       const mask = new Uint8Array(cropWidth * cropHeight);
       let pixels = 0;
-      let minX = cropWidth;
-      let maxX = -1;
-      let minY = cropHeight;
-      let maxY = -1;
       for (let y = 0; y < cropHeight; y += 1) {
         for (let x = 0; x < cropWidth; x += 1) {
           const at = (y * cropWidth + x) * 4;
           const red = data[at];
           const green = data[at + 1];
           const blue = data[at + 2];
-          // The saloon is a pale blue-grey panel over dark asphalt: a bright
-          // pixel whose blue leads its red. Beige pavement and white paint do
-          // not qualify, and neither does the road.
-          if (blue > 120 && blue >= red + 10 && green >= red) {
+          // The saloon is a pale blue-grey panel over dark asphalt: bright, and
+          // blue by a wide margin over its own red. Beige pavement and white
+          // paint do not qualify, and neither does the road. The brightness
+          // floor is part of the rule, not a nicety: a kerb is the same hue at
+          // half the light, and one in frame out-counted the whole car and
+          // failed a model that was drawn correctly (measured 2026-12-09).
+          if (
+            blue > 140 &&
+            blue >= red + 20 &&
+            green >= red &&
+            red + green + blue > 470
+          ) {
             mask[y * cropWidth + x] = 1;
             pixels += 1;
-            if (x < minX) minX = x;
-            if (x > maxX) maxX = x;
-            if (y < minY) minY = y;
-            if (y > maxY) maxY = y;
           }
         }
       }
+      // Bridge the dark lines INSIDE a car — glazing, the roof bar, a wheel
+      // arch — before asking whether the paint is one piece. A float32 shatter
+      // leaves shards hundreds of pixels apart at this zoom, so a window this
+      // wide cannot hide one; it only forgives the trim drawn over the body.
+      const CLOSE_PX = 24;
+      const bridged = (() => {
+        const rows = new Uint8Array(mask.length);
+        for (let y = 0; y < cropHeight; y += 1) {
+          const base = y * cropWidth;
+          let last = -1e6;
+          for (let x = 0; x < cropWidth; x += 1) {
+            if (mask[base + x]) last = x;
+            if (x - last <= CLOSE_PX) rows[base + x] = 1;
+          }
+          last = 1e6;
+          for (let x = cropWidth - 1; x >= 0; x -= 1) {
+            if (mask[base + x]) last = x;
+            if (last - x <= CLOSE_PX) rows[base + x] = 1;
+          }
+        }
+        const out = new Uint8Array(mask.length);
+        for (let x = 0; x < cropWidth; x += 1) {
+          let last = -1e6;
+          for (let y = 0; y < cropHeight; y += 1) {
+            if (rows[y * cropWidth + x]) last = y;
+            if (y - last <= CLOSE_PX) out[y * cropWidth + x] = 1;
+          }
+          last = 1e6;
+          for (let y = cropHeight - 1; y >= 0; y -= 1) {
+            if (rows[y * cropWidth + x]) last = y;
+            if (last - y <= CLOSE_PX) out[y * cropWidth + x] = 1;
+          }
+        }
+        return out;
+      })();
       // Largest 4-connected component: a whole car is one, a fragment is many.
-      const seen = new Uint8Array(mask.length);
+      const seen = new Uint8Array(bridged.length);
       const stack = [];
       let largest = 0;
-      for (let start = 0; start < mask.length; start += 1) {
-        if (!mask[start] || seen[start]) continue;
+      let painted = 0;
+      let boxWidth = 0;
+      let boxHeight = 0;
+      for (let start = 0; start < bridged.length; start += 1) {
+        if (!bridged[start] || seen[start]) continue;
         seen[start] = 1;
         stack.push(start);
         let size = 0;
+        let paint = 0;
+        let left = cropWidth;
+        let right = -1;
+        let top = cropHeight;
+        let bottom = -1;
         while (stack.length) {
           const at = stack.pop();
           size += 1;
+          if (mask[at]) paint += 1;
           const x = at % cropWidth;
           const y = (at - x) / cropWidth;
+          if (x < left) left = x;
+          if (x > right) right = x;
+          if (y < top) top = y;
+          if (y > bottom) bottom = y;
           const neighbours = [
             [x + 1, y],
             [x - 1, y],
@@ -230,27 +279,68 @@ async function measure(browser, png) {
           for (const [nx, ny] of neighbours) {
             if (nx < 0 || ny < 0 || nx >= cropWidth || ny >= cropHeight) continue;
             const next = ny * cropWidth + nx;
-            if (mask[next] && !seen[next]) {
+            if (bridged[next] && !seen[next]) {
               seen[next] = 1;
               stack.push(next);
             }
           }
         }
-        if (size > largest) largest = size;
+        // The largest piece is the car the camera framed, so the silhouette is
+        // ITS box: a kerb or a facade in frame must not widen it.
+        if (size > largest) {
+          largest = size;
+          painted = paint;
+          boxWidth = right - left + 1;
+          boxHeight = bottom - top + 1;
+        }
       }
       return {
         width: image.width,
         height: image.height,
         pixels,
         largest,
-        share: pixels ? largest / pixels : 0,
-        boxWidth: maxX >= minX ? maxX - minX + 1 : 0,
-        boxHeight: maxY >= minY ? maxY - minY + 1 : 0,
+        // The share is the PAINT that one piece holds, so the bridged trim
+        // cannot push it over 1 and hide a real split.
+        share: pixels ? painted / pixels : 0,
+        boxWidth,
+        boxHeight,
       };
     }, png.toString('base64'));
   } finally {
     await page.close();
   }
+}
+
+/**
+ * Enter a solo drive, the way a person on the landing page does.
+ *
+ * The page OFFERS the street this box saved and never enters it (see
+ * `readLastCorner` in drive.component.ts), so the check presses Drive solo.
+ * The press is RETRIED: a click that lands before Angular has bound its handler
+ * is swallowed, and a build runner hydrates well after the DOM is there —
+ * measured, the first CI run sat on the landing page until the wait gave up.
+ * The corner pressed is the saved road's own, so the street comes from the
+ * store instead of asking the map service.
+ */
+async function enterSoloDrive(page) {
+  const start = page.locator('#drive-start-solo-drive');
+  const stage = page.locator('.drive-stage[data-renderer]');
+  await start.waitFor({ state: 'visible', timeout: 90_000 });
+  const deadline = Date.now() + 150_000;
+  while (Date.now() < deadline) {
+    if (await stage.count()) return;
+    await start.click({ timeout: 10_000, force: true }).catch(() => {});
+    await page.waitForTimeout(3_000);
+  }
+  // A bare timeout says nothing about WHY, and the log is all CI leaves behind.
+  const state = await page.evaluate(() => ({
+    stage: !!document.querySelector('.drive-stage'),
+    renderer: document.querySelector('.drive-stage')?.getAttribute('data-renderer') ?? null,
+    extrusions: document.querySelector('#drive-hud')?.getAttribute('data-extrusions') ?? null,
+    pressed: document.querySelector('#drive-start-solo-drive')?.getAttribute('disabled'),
+    text: (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 240),
+  }));
+  throw new Error(`the drive never started: ${JSON.stringify(state)}`);
 }
 
 let browser = null;
@@ -274,14 +364,9 @@ try {
     waitUntil: 'domcontentloaded',
     timeout: 90_000,
   });
-  // The landing page OFFERS the street this box saved and never enters it (see
-  // `readLastCorner` in drive.component.ts), so the check makes the same press
-  // a person does. The corner is the saved road's own, so this is served from
-  // the store instead of asking the map service.
-  await page.click('#drive-start-solo-drive');
   // The 3D layer exists once the page has painted a frame; the inspection
   // camera jumps to the car on that same paint.
-  await page.waitForSelector('.drive-stage[data-renderer]', { timeout: 60_000 });
+  await enterSoloDrive(page);
   await page.waitForFunction(
     () => (document.querySelector('#drive-hud')?.getAttribute('data-extrusions') ?? '').includes('building-3d'),
     { timeout: 60_000 },
@@ -315,8 +400,7 @@ try {
     [saved, { lat: 33.4482, lon: -112.074 }],
   );
   await nightPage.goto(`${base}/?models=1`, { waitUntil: 'domcontentloaded', timeout: 90_000 });
-  await nightPage.click('#drive-start-solo-drive');
-  await nightPage.waitForSelector('.drive-stage[data-renderer]', { timeout: 60_000 });
+  await enterSoloDrive(nightPage);
   await nightPage.waitForFunction(
     () =>
       (document.querySelector('#drive-hud')?.getAttribute('data-extrusions') ?? '').includes(
