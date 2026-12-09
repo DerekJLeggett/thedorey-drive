@@ -269,6 +269,21 @@ designed waterline so the boot-topping is in the water, and a plaque names her
 when the camera is over the lake (1.6 km), which is the only warning a driver
 gets that the grey shape out there has her guns in play.
 
+### The water, and its hour
+
+The basemap's own water is painted rather than tinted: the page draws eight
+ripple phases (`waterPatternImage`) onto the style's `water` layer and cycles
+them through `waterPhase`, and the shore gets a wash, a breaker and a foam line
+clipped to the water polygons the basemap already knows (`shoreLineLayers`). All
+four read the hour — a night wash is dimmer, the foam goes pale instead of
+bright — because the same ripple keeps a daytime sun over a night lake.
+
+That hour is the page's own: the **Day / Dusk / Night** chips, and nothing
+separate for the sea. The world map has a `toggleSeaNight` switch because that
+page has no hour control at all; here a second switch would be a second answer
+to the same question, and a driver who set the sky to Midnight and the water to
+noon would be reading two clocks at once.
+
 ### The police
 
 A room also has **police**, and they are the room's own bodies rather than a
