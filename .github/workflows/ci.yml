@@ -23,6 +23,14 @@ jobs:
           cache: npm
           cache-dependency-path: drive/package-lock.json
 
+      # The room here and the one inside the desktop app cannot be one file —
+      # different runtimes — but they must not disagree about the fight. The
+      # parent checkout compares them; this repository has no Rust tree, so it
+      # checks itself against the numbers that were agreed there. No install, so
+      # it costs a second.
+      - name: The room still plays the fight the desktop room agreed to
+        run: node scripts/check-room-rules.mjs
+
       - name: Build
         working-directory: drive
         run: |
