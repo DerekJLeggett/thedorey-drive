@@ -41,51 +41,10 @@ jobs:
         working-directory: host
         run: npm test
 
+      # The host's no-key contract lives in one script, so a local run and
+      # this job ask the same questions (see scripts/smoke-host.mjs).
       - name: Smoke the host with NO traffic key
-        working-directory: host
-        env:
-          PORT: 8090
-          HOST: 127.0.0.1
-          DRIVE_DIST: ../drive/dist/drive/browser
-        run: |
-          node server.mjs > host.log 2>&1 &
-          for _ in $(seq 1 30); do
-            curl -fsS -o /dev/null http://127.0.0.1:8090/health && break
-            sleep 0.5
-          done
-          set -eux
-          curl -fsS http://127.0.0.1:8090/health | grep -q '"ok":true'
-          # The page learns its API base, which is this host's own /api, and the
-          # room this host runs at its own origin.
-          curl -fsS http://127.0.0.1:8090/config.js | grep -q '"/api"'
-          curl -fsS http://127.0.0.1:8090/config.js | grep -q 'ws://127.0.0.1:8090/room'
-          # No key: the status says so, and the feeds refuse in words.
-          curl -fsS http://127.0.0.1:8090/api/az511/status | grep -q '"configured":false'
-          code=$(curl -s -o body.json -w '%{http_code}' http://127.0.0.1:8090/api/az511/events)
-          test "$code" = 503
-          grep -q '"error"' body.json
-          # The lobby's read: an empty hosted room, not a 404.
-          curl -fsS http://127.0.0.1:8090/room/status | grep -q '"room":"free-for-all"'
-          curl -fsS http://127.0.0.1:8090/room/status | grep -q '"players":\[\]'
-          # The logo proxy is an allowlist, not an open proxy.
-          code=$(curl -s -o /dev/null -w '%{http_code}' \
-            'http://127.0.0.1:8090/api/logo?url=https%3A%2F%2Fexample.com%2F')
-          test "$code" = 403
-          # The page, a hashed bundle, the MapLibre worker and the SPA fallback.
-          curl -fsS -o /dev/null http://127.0.0.1:8090/
-          curl -fsS -o /dev/null http://127.0.0.1:8090/maplibre/maplibre-gl-worker.mjs
-          curl -fsS -o /dev/null http://127.0.0.1:8090/drive
-          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8090/nope.txt)
-          test "$code" = 404
-          # A request line may be malformed, and it must cost that request only:
-          # `//` and a bad escape once threw out of `new URL` and took the whole
-          # host down. Health afterwards is the assertion that the process lived.
-          code=$(curl --path-as-is -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8090//)
-          test "$code" = 200
-          code=$(curl --path-as-is -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8090/%E0%A4%A')
-          test "$code" = 400
-          curl -fsS http://127.0.0.1:8090/health | grep -q '"ok":true'
-          cat host.log
+        run: node scripts/smoke-host.mjs
 
       - name: Check the live AZ 511 feed when the key is set
         working-directory: host

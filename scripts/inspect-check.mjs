@@ -442,7 +442,6 @@ try {
   await nightPage.waitForTimeout(9000);
   const hour = await nightPage.evaluate(() => ({
     stored: localStorage.getItem('thedorey.drive.time'),
-    pressed: document.querySelector('#drive-time-night')?.getAttribute('aria-pressed'),
   }));
   const nightBox = await stageBox(nightPage);
   // A night street is heavier to raster than an empty one, and this runs on a
@@ -475,8 +474,8 @@ try {
       `only ${night.lit} lit window pixels after dark — the facades are not lighting up`,
     );
   }
-  if (hour.pressed !== 'true') {
-    failures.push(`the page did not open at night (stored ${hour.stored}, pressed ${hour.pressed})`);
+  if (hour.stored !== 'night') {
+    failures.push(`the page did not open at night (stored ${hour.stored})`);
   }
   if (failures.length) {
     console.error('inspect-check: FAIL');

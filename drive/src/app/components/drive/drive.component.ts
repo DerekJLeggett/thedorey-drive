@@ -54,6 +54,7 @@ import type { OvertureStreet } from '../../services/overture-map.util';
 import {
   ALTITUDE,
   DRIVE,
+  FLIGHT_STRAFE_MPS,
   JUMP,
   PRESETS,
   altitudeLine,
@@ -61,17 +62,22 @@ import {
   cumulativeMetres,
   engineTone,
   flightAltitudeLine,
+  flightBankDeg,
+  flightLeanDeg,
   haversineMetres,
   hopLine,
   integrateAltitude,
+  integrateSpeed,
   placeText,
   reasonText,
   slipLine,
   speedLine,
+  stepHillAir,
   stepHop,
   stepVehicle,
+  steerToward,
 } from '../../services/drive.util';
-import type { DrivePad, DrivePlace } from '../../services/drive.util';
+import type { DrivePad, DrivePlace, HillAirState } from '../../services/drive.util';
 import { EngineSound } from '../../services/engine-sound';
 import {
   CITY,
@@ -1093,7 +1099,6 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
 
   @ViewChild('stage') private stage?: ElementRef<HTMLElement>;
   @ViewChild('cityMap') private cityMapHost?: ElementRef<HTMLElement>;
-  @ViewChild('modesRow') private modesRow?: ElementRef<HTMLElement>;
 
   /**
    * Whether a road can be read here at all.
@@ -1187,16 +1192,35 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   /** A solo car's hop: metres over the road, and the vertical speed behind it. */
   readonly hopAltitude = signal(0);
   private hopMps = 0;
+  /**
+   * The car's own vertical state over uneven ground: a crest at speed leaves
+   * the road, and gravity brings it back. This is not the kicker's hop and not
+   * the flier's climb — it is the road falling away under a fast car.
+   */
+  readonly hillAltitude = signal(0);
+  private hillAir: HillAirState = {
+    airborne: false,
+    altitudeM: 0,
+    climbMps: 0,
+    groundM: null,
+    riseMps: 0,
+  };
   /** `Air 4 m` while the car is over the road, or null. */
   readonly hopText = computed(() =>
-    hopLine(Math.max(this.hopAltitude(), this.multiplayer.self()?.altitude ?? 0)),
+    hopLine(
+      Math.max(this.hopAltitude(), this.hillAltitude(), this.multiplayer.self()?.altitude ?? 0),
+    ),
   );
   /**
    * The camera's height: the view's Up/Down plus the car's own hop — the solo
    * one, or the room's, which is where the hits are decided.
    */
   readonly viewAltitude = computed(
-    () => this.altitude() + this.hopAltitude() + (this.roomFlying() ? 0 : this.flightAltitude()),
+    () =>
+      this.altitude() +
+      this.hopAltitude() +
+      this.hillAltitude() +
+      (this.roomFlying() ? 0 : this.flightAltitude()),
   );
   /** One press of the kicker, spent by the frame that sends it. */
   readonly jump = signal(false);
@@ -1336,16 +1360,6 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   /** A mirror is drawn while a drive is: on a parked car it is just a frame. */
   readonly mirrorOn = computed(() => this.running() && this.cityPoint() !== null);
   readonly controllerName = signal<string | null>(null);
-  /**
-   * Where the HUD starts, below the row of mode chips.
-   *
-   * Both used to be pinned to the same top-left corner, so the speed, the
-   * street and the places were drawn straight through "OpenStreetMap + AWS
-   * terrain" (bench 2026-11-30, the first capture of this page on a street).
-   * The chips wrap at narrow widths, so the offset is MEASURED rather than a
-   * second hardcoded number that goes wrong the next time a chip is added.
-   */
-  readonly hudTop = signal<number | null>(null);
   /**
    * Free look: the camera turns on the car without the car moving.
    *
@@ -1772,8 +1786,8 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
    */
   readonly flightBank = computed(() => {
     if (this.soloFlying()) {
-      // The same read the cockpit wheel gives: the nose rolls into a turn.
-      return this.steerLock() * 30;
+      // A slight lean into the strafe, not a turn: the plane is sliding.
+      return flightBankDeg(this.steerLock());
     }
     const roll = this.multiplayer.self()?.roll ?? 0;
     return Number.isFinite(roll) ? roll : 0;
@@ -2039,7 +2053,6 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   /** The elevation baseline the map's camera holds (see `paintCity`). */
   private cityLoadTimer: ReturnType<typeof setTimeout> | null = null;
   private resizeObserver: ResizeObserver | null = null;
-  private modesObserver: ResizeObserver | null = null;
   private raf = 0;
   private last = 0;
   private lastCollisionCheck = 0;
@@ -2244,7 +2257,6 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       }
       this.ensureCity();
       this.observeStage();
-      this.observeModes();
       this.resize();
     });
     // The shell's own D-pad handler listens on `document` in the BUBBLE phase
@@ -2337,8 +2349,6 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     this.cancelRoamRetry();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
-    this.modesObserver?.disconnect();
-    this.modesObserver = null;
     this.gamepadService.setNavigationSuppressed(false);
     this.disposeCity();
     this.engineSound.dispose();
@@ -2755,11 +2765,11 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   /**
    * One frame of a SOLO aircraft.
    *
-   * There is no server here: the same arcade step that winds the car's wheel
-   * flies the plane, at the room's own flying ceiling, and the climb is the
-   * view-height pair (Up/Down, or the left stick's up/down on a pad). The plane
-   * ignores buildings and traffic on purpose — it is above them, and a flight
-   * that stopped at a bollard would be a car with a taller camera.
+   * There is no server here. A plane does not steer like a car: the stick
+   * slides it SIDEWAYS while the nose keeps pointing where it was, and the roll
+   * and the nose lean are a few degrees of attitude rather than a turn. Up/Down
+   * still climb, and the plane ignores buildings and traffic on purpose — it is
+   * above them.
    */
   private stepSoloFlight(
     dt: number,
@@ -2769,39 +2779,38 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     lower: number,
     steering: number,
   ): void {
-    const frame = stepVehicle(
-      {
-        speedMph: Math.max(0, this.speed()),
-        bearing: this.driveBearing(),
-        steer: this.steerLock(),
-      },
-      { throttle, brake, steering },
-      dt,
-      this.flyTopSpeedMph,
-      1,
-    );
-    this.steerLock.set(frame.steer);
+    // The wheel winds on and springs back so the HUD and the lean have a value
+    // to read, but it no longer yaws the plane.
+    const steer = steerToward(this.steerLock(), steering, dt);
+    this.steerLock.set(steer);
+    this.steering.set(steering);
     this.slipDeg.set(0);
-    this.speed.set(Math.max(0, frame.speedMph));
-    this.driveBearing.set(frame.bearing);
+    const speedMph = Math.max(
+      0,
+      integrateSpeed(Math.max(0, this.speed()), throttle, brake, dt, this.flyTopSpeedMph),
+    );
+    this.speed.set(speedMph);
     const currentLat = this.driveLat();
     const currentLon = this.driveLon();
     if (currentLat === null || currentLon === null) {
       this.resetVehiclePose();
       return;
     }
-    const stepM = Math.max(0, frame.speedMph) * DRIVE.mphToMetresPerSec * dt;
-    const moved = offsetPoint(currentLat, currentLon, stepM, frame.moveBearing);
+    const bearing = this.driveBearing();
+    const stepM = speedMph * DRIVE.mphToMetresPerSec * dt;
+    const forward = offsetPoint(currentLat, currentLon, stepM, bearing);
+    // The stick needs airspeed to bite: a parked plane sliding sideways would
+    // be a hovering car.
+    const strafeMps = FLIGHT_STRAFE_MPS * clamp(speedMph / 40, 0.2, 1);
+    const moved = offsetPoint(forward.lat, forward.lon, steer * strafeMps * dt, bearing + 90);
     this.driveLat.set(moved.lat);
     this.driveLon.set(moved.lon);
     this.travelled.set(this.travelled() + stepM);
     const climb = clamp(rise - lower, -1, 1);
-    this.flightAltitude.set(
-      clamp(this.flightAltitude() + climb * 24 * dt, 25, 300),
-    );
+    this.flightAltitude.set(clamp(this.flightAltitude() + climb * 24 * dt, 25, 300));
     // The nose follows the stick rather than snapping: a climb is a pitch, and
-    // the camera's own tilt reads from this one number.
-    const targetPitch = climb * 18;
+    // a forward or backward press leans a few degrees the way it is going.
+    const targetPitch = climb * 18 + flightLeanDeg(throttle, brake);
     this.soloPitch.set(
       this.soloPitch() + (targetPitch - this.soloPitch()) * Math.min(1, dt * 4),
     );
@@ -3039,6 +3048,16 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     this.driveBearing.set(first.bearing);
     this.steerLock.set(0);
     this.slipDeg.set(0);
+    this.hillAir = {
+      airborne: false,
+      altitudeM: 0,
+      climbMps: 0,
+      groundM: null,
+      riseMps: 0,
+      distanceM: 0,
+      samples: [],
+    };
+    this.hillAltitude.set(0);
   }
 
   private steerDirection(): -1 | 0 | 1 {
@@ -3596,6 +3615,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       }
       this.checkStopSigns(moved, mph);
     }
+    this.updateHillAir(dt);
     this.stepPropPhysics(dt);
     this.updateEngineSound(this.speed(), throttle, brakePedal);
     this.updateMirror(now);
@@ -9723,33 +9743,18 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
 
   private resize(): void {
     this.cityMap?.resize();
-    this.layoutHud();
     this.paintCity(true);
   }
 
-  /** The mode chips grow and wrap; the HUD follows their real bottom edge. */
-  private observeModes(): void {
-    const modes = this.modesRow?.nativeElement;
-    if (!modes || this.modesObserver || typeof ResizeObserver === 'undefined') {
-      this.layoutHud();
+  /** Follow the road's ground, or leave it when a crest throws the car. */
+  private updateHillAir(dt: number): void {
+    const lat = this.driveLat();
+    const lon = this.driveLon();
+    if (lat === null || lon === null) {
       return;
     }
-    this.modesObserver = new ResizeObserver(() => this.layoutHud());
-    this.modesObserver.observe(modes);
-    this.layoutHud();
-  }
-
-  private layoutHud(): void {
-    const modes = this.modesRow?.nativeElement;
-    const stage = this.stage?.nativeElement;
-    if (!modes || !stage) {
-      this.hudTop.set(null);
-      return;
-    }
-    const gap = modes.getBoundingClientRect().bottom - stage.getBoundingClientRect().top;
-    // The HUD sits a little under the chips; a stage that starts below them
-    // (a drive that has not begun) keeps the stylesheet's own corner.
-    this.hudTop.set(Math.max(10, Math.round(gap + 8)));
+    this.hillAir = stepHillAir(this.hillAir, this.groundHeight(lat, lon), this.speed(), dt);
+    this.hillAltitude.set(this.hillAir.altitudeM);
   }
 
   private layoutWorld(): void {

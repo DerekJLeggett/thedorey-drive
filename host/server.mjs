@@ -81,6 +81,12 @@ const STATS_ON = String(process.env.DRIVE_STATS ?? '1') !== '0';
 const STATS_FILE = (process.env.DRIVE_STATS_FILE ?? join(HERE, 'data', 'stats.json')).trim();
 const STATS = STATS_ON ? new StatsStore({ file: STATS_FILE }) : null;
 const ROOM_HUB = ROOM_ENABLED && !ROOM ? new RoomHub({ stats: STATS }) : null;
+/**
+ * One access line per request. On by default, because a public host whose only
+ * trace is a process that is still up cannot answer "what happened at 21:04".
+ * `DRIVE_LOG=0` silences it for an operator who wants the banner only.
+ */
+const LOG_REQUESTS = String(process.env.DRIVE_LOG ?? '1') !== '0';
 
 const MIME = new Map(Object.entries({
   '.html': 'text/html; charset=utf-8',
@@ -217,7 +223,43 @@ function serveStatic(pathname, response) {
   return true;
 }
 
+/** The caller's address, from the proxy's header when there is one. */
+const clientIp = (request) => {
+  const forwarded = String(request.headers['x-forwarded-for'] ?? '').split(',')[0].trim();
+  return forwarded || request.socket.remoteAddress || '-';
+};
+
+/**
+ * One request, one line, JSON so a collector can read it.
+ *
+ * The QUERY STRING is deliberately absent: AZ 511 takes its key as a query
+ * parameter and an external traffic proxy may too, so a URL is not a safe thing
+ * to reprint. So is the Cookie header — it carries the player key.
+ */
+const accessLog = (request, response, path, startedAt) => {
+  if (!LOG_REQUESTS) {
+    return;
+  }
+  console.log(
+    JSON.stringify({
+      event: 'request',
+      time: new Date().toISOString(),
+      method: request.method,
+      path,
+      status: response.statusCode,
+      ms: Math.round(performance.now() - startedAt),
+      ip: clientIp(request),
+    }),
+  );
+};
+
 const server = createServer(async (request, response) => {
+  const startedAt = performance.now();
+  // Undecoded on purpose: it is a label, not a route, and it never includes the
+  // query string or anything a client could use to forge a log line.
+  const loggedPath = (request.url ?? '/').split('?')[0].slice(0, 200);
+  response.on('finish', () => accessLog(request, response, loggedPath, startedAt));
+
   // Cross-origin isolation, so the page's local Whisper can use threaded WASM
   // (SharedArrayBuffer) and WebGPU's compute path instead of the single-thread
   // fallback. Every asset this host serves is same-origin, and the page's map
@@ -227,6 +269,23 @@ const server = createServer(async (request, response) => {
   response.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
   response.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
   response.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  // Nothing here should be sniffed into a type it is not, framed by another
+  // page, or used to reach a camera and a card reader. The microphone and the
+  // location stay on: the battle assistant listens and "roam here" asks where
+  // the car is. The CSP is deliberately only the two directives that cannot
+  // break the page — a script-src for MapLibre, its blob: workers, the WASM
+  // runtime and the map CDNs is a policy that needs its own measurement.
+  response.setHeader('X-Content-Type-Options', 'nosniff');
+  response.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  response.setHeader('X-Frame-Options', 'DENY');
+  response.setHeader('Content-Security-Policy', "frame-ancestors 'none'; base-uri 'self'");
+  response.setHeader('Permissions-Policy', 'camera=(), payment=(), geolocation=(self), microphone=(self)');
+  // Only over TLS: a browser that is handed HSTS on plain http ignores it, and
+  // a cached one would make a plain-http host unreachable. Behind Caddy the
+  // forwarded scheme is the honest answer (see `secureRequest`).
+  if (secureRequest(request)) {
+    response.setHeader('Strict-Transport-Security', 'max-age=31536000');
+  }
 
   // The request line is whatever the client sent, and two ordinary shapes throw:
   // `GET // HTTP/1.1` parses as a protocol-relative URL with no host, and a bad
@@ -364,6 +423,27 @@ const server = createServer(async (request, response) => {
   send(response, 404, 'text/plain; charset=utf-8', 'not found');
 });
 
+// A request that is not even a request is still something an operator wants to
+// see — the malformed leading `//` that once killed this process arrived here.
+server.on('clientError', (error, socket) => {
+  if (LOG_REQUESTS) {
+    console.warn(
+      JSON.stringify({ event: 'client-error', time: new Date().toISOString(), code: error.code }),
+    );
+  }
+  if (!socket.writable || error.code === 'ECONNRESET') {
+    socket.destroy();
+    return;
+  }
+  socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+});
+// A slowloris is cheap to send and expensive to hold: the defaults (60 s of
+// headers, 300 s a request) are generous for a page that answers in
+// milliseconds. The websocket is already upgraded and is not bounded by these.
+server.headersTimeout = 20_000;
+server.requestTimeout = 30_000;
+server.keepAliveTimeout = 5_000;
+
 if (ROOM_HUB) {
   // The identity on a socket is the cookie the page was served with. It is not
   // in the join message: a page's claim about who it is would be worth nothing.
@@ -386,6 +466,19 @@ const shutdown = () => {
 };
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
+// An exception that reached the loop is not something to swallow and keep
+// serving from: say what it was with its stack, then let systemd restart a
+// clean process. Without the line, the only trace is systemd's exit code.
+process.on('uncaughtException', (error) => {
+  console.error(
+    JSON.stringify({
+      event: 'uncaught',
+      time: new Date().toISOString(),
+      error: String(error?.stack ?? error),
+    }),
+  );
+  process.exit(1);
+});
 
 server.listen(PORT, HOST, () => {
   console.log(`drive host on http://${HOST}:${PORT}`);
@@ -398,4 +491,5 @@ server.listen(PORT, HOST, () => {
     `  stats:   ${STATS ? `${STATS.size} players in ${STATS.file}` : 'off'}`,
   );
   console.log(`  logos:   /api/logo → ${LOGO_HOST}${LOGO_PATH}`);
+  console.log(`  log:     ${LOG_REQUESTS ? 'one JSON line per request (DRIVE_LOG=0 to mute)' : 'off'}`);
 });

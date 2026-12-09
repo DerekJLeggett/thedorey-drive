@@ -9,7 +9,7 @@ import type {
 } from 'maplibre-gl';
 
 import type { StreetImage } from '../models/mapillary.model';
-import { ALTITUDE, DRIVE, clamp, driveAt, haversineMetres } from './drive.util';
+import { ALTITUDE, DRIVE, clamp, driveAt, flightAimPitch, haversineMetres } from './drive.util';
 
 /**
  * The city view's geometry, kept pure so it can be pinned without WebGL.
@@ -302,34 +302,16 @@ export const FLIGHT = {
   maxM: 300,
   /** Zoom levels given up at the ceiling. */
   zoomOut: 2.2,
-  pitchDrop: 40,
-  /** Never past this, or a plane stops looking along its own street. */
-  minPitch: 40,
-  /**
-   * Degrees of camera tilt bought per degree of nose-up attitude.
-   *
-   * This is the cockpit read. MapLibre measures its own pitch from straight
-   * down, so looking UP is a BIGGER number: at 1.0 the aim rises exactly as far
-   * as the nose does and the ground falls away under it, instead of the map
-   * tipping DOWN as the nose comes up, which read as a tilted map rather than an
-   * attitude.
-   */
-  pitchPerDegree: 1,
-  /**
-   * MapLibre's own limit (see `LOOK.maxPitch`) and the street camera's angle,
-   * so a plane at the road IS the street camera. At 80 this clamp flattened
-   * that 85 by five degrees, which is a visible jump for a room that joins as
-   * flying after driving.
-   */
-  maxPitch: 85,
 } as const;
 
 /**
- * The camera for an aircraft at `altitudeM`, aimed down the road it flies over.
+ * The camera for an aircraft at `altitudeM`, aimed forward along its street.
  *
- * `pitchDeg` is the AEROPLANE's nose attitude: the frame tips with the nose, so
- * a climb looks like a climb. It is clamped at `minPitch` like the climb itself,
- * because a camera past the horizon is a sky the map cannot draw.
+ * The default aim is STRAIGHT FORWARD: a flier looks down the road, not at the
+ * ground under it, so the height changes the zoom and not the aim. `pitchDeg`
+ * is the AEROPLANE's nose attitude: a nose-down attitude tips the aim down;
+ * nose-up is already at the clamp, because a map camera cannot be aimed above
+ * the horizon.
  */
 export function flightCameraView(altitudeM: number, stagePx = 0, pitchDeg = 0): CityCamera {
   const safe = clamp(Number.isFinite(altitudeM) ? altitudeM : 0, 0, FLIGHT.maxM);
@@ -337,13 +319,8 @@ export function flightCameraView(altitudeM: number, stagePx = 0, pitchDeg = 0): 
   const nose = Number.isFinite(pitchDeg) ? pitchDeg : 0;
   return {
     zoom: eyeZoom(stagePx, CITY_HOOD.pitch) - FLIGHT.zoomOut * share,
-    // The nose is the instrument for the camera too: up tilts the aim toward the
-    // horizon, down tips it back over the road, clamped at both ends.
-    pitch: clamp(
-      CITY_HOOD.pitch - FLIGHT.pitchDrop * share + nose * FLIGHT.pitchPerDegree,
-      FLIGHT.minPitch,
-      FLIGHT.maxPitch,
-    ),
+    // Straight forward by default: height changes the zoom, not the aim.
+    pitch: flightAimPitch(nose),
     lookAheadM: CITY_HOOD.lookAheadM,
   };
 }

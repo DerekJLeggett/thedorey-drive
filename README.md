@@ -63,11 +63,47 @@ answers four things besides files:
 
 Environment: `PORT` (8090), `HOST` (127.0.0.1), `DRIVE_DIST`, `AZ511_API_KEY`,
 `DRIVE_TRAFFIC_API`, `DRIVE_ROOM_URL`, `DRIVE_ROOM` (default on; `0` turns the
-hosted room off), `DRIVE_STATS` (default on; `0` keeps no record at all) and
-`DRIVE_STATS_FILE` (default `host/data/stats.json`).
+hosted room off), `DRIVE_STATS` (default on; `0` keeps no record at all),
+`DRIVE_STATS_FILE` (default `host/data/stats.json`) and `DRIVE_LOG` (default on;
+`0` mutes the per-request line).
 
-`npm test` in `host/` runs the AZ 511 shaping, room-physics and WebSocket tests
-(`node --test`, no dependencies; the room cases open a loopback socket).
+Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options:
+DENY` with `frame-ancestors 'none'`, a `Referrer-Policy`, and a
+`Permissions-Policy` that keeps the microphone and the location (the battle
+assistant and "roam here" need them) and refuses the camera and payments. HSTS
+is sent only when the request arrived over TLS — Caddy's `X-Forwarded-Proto` is
+what tells this process so — because a rule cached for plain http would pin a
+scheme this host does not serve. The CSP is deliberately only those two
+directives: a `script-src` for MapLibre, its `blob:` workers, the WASM runtime
+and the map CDNs is a policy that needs its own measurement, and a wrong one is
+a blank page.
+
+Each request writes one JSON line to stdout (`event`, `time`, `method`, `path`,
+`status`, `ms`, `ip`), which systemd keeps in the journal: `journalctl -u drive
+-f` follows it live. The query string is never logged, because AZ 511 takes its
+key as a query parameter and an external traffic proxy may too; the cookie is
+never logged either. A request that cannot be parsed is a `client-error` line
+and a 400, and an exception that reaches the loop is an `uncaught` line with its
+stack before the process exits for systemd to restart.
+
+`npm test` in `host/` runs the AZ 511 shaping, room-physics, boss-street and
+WebSocket tests (`node --test`, no dependencies; the room cases open a loopback
+socket).
+
+For the contract itself, `node scripts/smoke-host.mjs` starts the built host on
+`127.0.0.1:8095` with no key and runs the same questions CI's smoke step does
+(`PORT` overrides the port). It needs a build in `drive/dist` first.
+
+The room's numbers are locked separately: `node scripts/check-room-rules.mjs`
+compares `host/room.mjs` with `host/room-rules.lock.json`, the 103 constants it
+shares with the desktop room. The boss boxes are data rather than a number, so
+the same check also asserts that `host/boss-streets.json` still exists, lists
+only foes the room can raise, has no inverted or overlapping box, and is still
+the file the room reads. Those box rules live in `scripts/boss-streets-rule.mjs`,
+the same validator TheDorey's `frontend/scripts/check-room-parity.mjs` runs, so
+the public guard and the two-room comparison cannot disagree about what a valid
+box is. CI runs the guard before the build, so a room that drifted from the
+desktop's cannot ship a different fight.
 
 ### Traffic (AZ 511) is built in, when a key is set
 
@@ -201,7 +237,8 @@ Players fight each other, and sometimes they face the same thing. Which thing is
 the **street's own**: a Phoenix street raises its fire bird (`phoenix`), a Tokyo
 street raises Godzilla (`godzilla`) and a New York street raises King Kong
 (`kong`) — read off the route's first point by `bossOfRoute`, because a room is
-handed a route and no city name — and anywhere else keeps the fire bird.
+handed a route and no city name. The boxes live in `host/boss-streets.json`, the
+one list both rooms read; anywhere else keeps the fire bird.
 
 After 20 s of ashes the monster rises out of the road the room is racing on. A
 kaiju or an ape patrols it at 18 m/s and spits a five-ball fan down the street
@@ -278,10 +315,10 @@ clipped to the water polygons the basemap already knows (`shoreLineLayers`). All
 four read the hour — a night wash is dimmer, the foam goes pale instead of
 bright — because the same ripple keeps a daytime sun over a night lake.
 
-That hour is the page's own: the **Day / Dusk / Night** chips, and nothing
+That hour is the page's own: the hour this box was last left at, with nothing
 separate for the sea. The world map has a `toggleSeaNight` switch because that
-page has no hour control at all; here a second switch would be a second answer
-to the same question, and a driver who set the sky to Midnight and the water to
+page has no hour of its own; here a second switch would be a second answer to
+the same question, and a driver who set the sky to Midnight and the water to
 noon would be reading two clocks at once.
 
 ### The police

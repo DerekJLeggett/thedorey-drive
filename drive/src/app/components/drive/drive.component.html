@@ -435,125 +435,6 @@
         }
       </div>
 
-      <div
-        #modesRow
-        class="drive-modes"
-        role="group"
-        aria-label="What draws the street, and the hour"
-      >
-        <span class="drive-modes__label">OpenStreetMap + AWS terrain</span>
-        <button
-          type="button"
-          id="drive-imagery"
-          class="drive-chip"
-          [attr.aria-pressed]="imageryOn()"
-          [attr.data-imagery-visible]="imageryOn() && timeOfDay() === 'day'"
-          (click)="toggleImagery()"
-          [title]="imageryTitle()"
-        >🛰 Imagery</button>
-        @if (sequence().length) {
-          <button
-            type="button"
-            id="drive-look"
-            class="drive-chip"
-            [attr.aria-pressed]="lookActive()"
-            (click)="toggleFreeLook()"
-            title="Turn the camera on the car without moving it: drag the map (or Q/E and R/F) to the horizon, the ground and the whole circle"
-          >👁 Free look</button>
-          <button
-            type="button"
-            id="drive-jump"
-            class="drive-chip"
-            (click)="jump.set(true)"
-            title="Hop the car off the road — a press at speed (J, or B on a pad)"
-          >⤒ Jump</button>
-          @if (multiplayer.online()) {
-            <!-- The turret's mode, where the driver can reach it: manual, the
-                 nearest car, or the street's own foe. The same cycle is T and
-                 the pad's Y. -->
-            <button
-              type="button"
-              id="drive-turret"
-              class="drive-chip"
-              [attr.aria-pressed]="turretMode() !== 'manual'"
-              [attr.data-turret-mode]="turretMode()"
-              (click)="cycleTurretMode()"
-              title="The roof turret: manual follows the view; the radar takes the nearest car or the phoenix (T, or Y on a pad)"
-            >{{ turretLabel() }}</button>
-          }
-          @if (lookActive()) {
-            <button
-              type="button"
-              id="drive-look-reset"
-              class="drive-chip"
-              (click)="resetLook()"
-              title="Aim back down the road without leaving free look"
-            >↺ Down the road</button>
-          }
-          <button
-            type="button"
-            id="drive-controls-chip"
-            class="drive-chip"
-            (click)="openControls('keys')"
-            title="Change the keyboard keys or the controller buttons"
-          >⚙ Controls</button>
-          <button
-            type="button"
-            id="drive-sound"
-            class="drive-chip"
-            [attr.aria-pressed]="soundOn()"
-            (click)="toggleSound()"
-            title="Engine and brake sound, synthesized in this page — no audio files, and off is remembered"
-          >{{ soundOn() ? '🔈 Sound on' : '🔇 Sound off' }}</button>
-          <!-- A drive hides the setup panel, and the Overture panel is how the
-               buildings are changed — so it opens over the street. -->
-          <button
-            type="button"
-            id="drive-overture-open"
-            class="drive-chip"
-            [attr.aria-pressed]="overtureOpen()"
-            (click)="toggleOverturePanel()"
-            title="Draw this street's buildings from an Overture PMTiles file, without leaving the drive"
-          >🏢 Buildings</button>
-        }
-        @if (modelsSkipped()) {
-          <button
-            type="button"
-            id="drive-models-on"
-            class="drive-chip"
-            (click)="enableVehicleModels()"
-            [title]="
-              'This browser reported ' +
-              (rendererLabel() ?? 'no WebGL renderer') +
-              ', so the cars are flat dots. Press to draw 3D models anyway — remembered for this box'
-            "
-          >🧊 Draw 3D cars</button>
-        }
-        <span class="drive-modes__label">Light</span>
-        <button
-          type="button"
-          class="drive-chip"
-          id="drive-time-auto"
-          [attr.aria-pressed]="autoConditions()"
-          (click)="setAutoConditions(!autoConditions())"
-          title="Follow this box's clock and its own weather: the sun, the sky and the lamps move with the hour, and an overcast reading flattens the sky"
-        >
-          🕓 Auto
-        </button>
-        @for (time of times; track time.key) {
-          <button
-            type="button"
-            class="drive-chip"
-            [id]="'drive-time-' + time.key"
-            [attr.aria-pressed]="timeOfDay() === time.key"
-            (click)="setTimeOfDay(time.key)"
-            [title]="'Drive at ' + time.key + ' — the sun, the sky, the lit windows and the lamps follow it'"
-          >
-            {{ time.label }}
-          </button>
-        }
-      </div>
-
       <div class="drive-stage" #stage [attr.data-renderer]="rendererLabel()">
         <div
           #cityMap
@@ -964,7 +845,6 @@
           <div
             class="drive-hud"
             id="drive-hud"
-            [style.top.px]="hudTop()"
             [class.drive-hud--collision]="collision() !== null"
             [attr.data-lat]="cityHud()?.lat"
             [attr.data-lon]="cityHud()?.lon"

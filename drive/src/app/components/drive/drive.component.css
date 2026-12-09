@@ -727,28 +727,9 @@
   font-size: 0.8rem;
 }
 
-.drive-modes {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem;
-  margin-top: 0.55rem;
-}
-
 .drive-chip--on {
   border-color: #38bdf8;
   background: rgba(56, 189, 248, 0.18);
-}
-
-.drive-modes__label {
-  display: inline-flex;
-  align-items: center;
-  min-height: 2.75rem;
-  padding: 0.3rem 0.7rem;
-  border: 1px solid rgba(125, 211, 252, 0.55);
-  border-radius: 999px;
-  background: rgba(7, 11, 18, 0.72);
-  color: #bae6fd;
-  font-size: 0.8rem;
 }
 
 .drive-page--immersive .drive-stage {
@@ -761,7 +742,6 @@
 }
 
 .drive-page--immersive .drive-stage-head,
-.drive-page--immersive .drive-modes,
 .drive-page--immersive .drive-actions {
   position: absolute;
   z-index: 3;
@@ -800,12 +780,6 @@
   border-radius: 0.45rem;
   background: rgba(7, 11, 18, 0.72);
   color: #e2e8f0;
-}
-
-.drive-page--immersive .drive-modes {
-  top: 3.5rem;
-  left: 0.75rem;
-  margin: 0;
 }
 
 .drive-page--immersive .drive-btn {
@@ -2197,11 +2171,5 @@
   .drive-page--immersive .drive-actions {
     right: 0.5rem;
     bottom: 5.25rem;
-  }
-
-  .drive-page--immersive .drive-modes {
-    top: 3.4rem;
-    left: 0.5rem;
-    max-width: calc(100% - 1rem);
   }
 }

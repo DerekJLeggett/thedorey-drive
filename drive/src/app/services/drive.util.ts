@@ -647,6 +647,176 @@ export function hopLine(metres: number): string | null {
   return `Air ${Math.round(metres)} m`;
 }
 
+/** The metres a solo flier slides sideways at full stick, per second. */
+export const FLIGHT_STRAFE_MPS = 18;
+/** Degrees a solo flier rolls into a strafe: a lean, not a turn. */
+export const FLIGHT_BANK_DEG = 12;
+/** Degrees the nose leans for the pedal: forward dips, back lifts. */
+export const FLIGHT_LEAN_DEG = 4;
+
+/**
+ * The camera's horizon limit, and how far down a flier may look.
+ *
+ * MapLibre measures its own pitch from straight down: 0 is the ground under the
+ * camera and 85 is as close to the horizon as the map can draw. A plane's
+ * default aim is that horizon, so the number is shared rather than re-tuned.
+ */
+export const FLIGHT_MAX_PITCH = 85;
+export const FLIGHT_MIN_PITCH = 40;
+
+/**
+ * The camera's pitch for a flier's nose, degrees.
+ *
+ * Straight FORWARD at rest: height changes the zoom, not the aim. A nose-down
+ * attitude tips the aim down with it; a nose-up one is already at the horizon,
+ * where the map's own limit is.
+ */
+export function flightAimPitch(noseDeg: number): number {
+  const nose = Number.isFinite(noseDeg) ? noseDeg : 0;
+  return clamp(FLIGHT_MAX_PITCH + Math.min(0, nose), FLIGHT_MIN_PITCH, FLIGHT_MAX_PITCH);
+}
+
+/** The roll for a strafe, degrees: positive is a right lean. */
+export function flightBankDeg(steer: number): number {
+  return clamp(steer, -1, 1) * FLIGHT_BANK_DEG;
+}
+
+/**
+ * The nose's lean for the pedal, degrees: positive is nose-up.
+ *
+ * Forward flight tips the nose down a few degrees and the brake tips it back —
+ * the lean a passenger reads as "moving forward", as opposed to the climb
+ * attitude Up/Down own.
+ */
+export function flightLeanDeg(throttle: number, brake: number): number {
+  return (clamp(brake, 0, 1) - clamp(throttle, 0, 1)) * FLIGHT_LEAN_DEG;
+}
+
+/** One ground sample the hill step keeps, by metres travelled. */
+export interface HillSample {
+  /** Metres driven when this ground was under the car. */
+  distanceM: number;
+  groundM: number;
+}
+
+/** One frame of a car's vertical state over uneven ground. */
+export interface HillAirState {
+  airborne: boolean;
+  /** Metres above the ground under the car. */
+  altitudeM: number;
+  climbMps: number;
+  /** The ground the last frame stood on; null before the first sample. */
+  groundM: number | null;
+  /** How fast that ground was rising, m/s. */
+  riseMps: number;
+  /** Metres driven so far, so samples can be aged by distance rather than time. */
+  distanceM?: number;
+  /** The ground over the last `HILL.windowM`, oldest first. */
+  samples?: HillSample[];
+}
+
+export const HILL = {
+  /** Below this the car is too slow to leave a crest. */
+  minMph: 45,
+  /** Gravity for a hill launch: real, unlike the kicker's arcade 27.8. */
+  gravityMps2: 9.81,
+  /** How far back a crest is read: a hill is a shape, not one frame. */
+  windowM: 40,
+  /** A crest must follow a climb of at least this many metres... */
+  riseM: 0.5,
+  /** ...and fall this far past the top before the car leaves it. */
+  dropM: 0.6,
+  /** The most upward speed a crest may hand the car. */
+  maxLaunchMps: 6,
+} as const;
+
+/**
+ * One frame of the car over a hill: follow the ground, or leave it.
+ *
+ * A car is glued to the road until the road falls away faster than it was
+ * climbing. At a crest the ground's vertical speed flips sign in one frame; the
+ * car keeps the upward speed it had, and from there gravity alone decides when
+ * it lands. The ground is sampled by the caller (the map's terrain), so this
+ * stays a pure step a test can drive over an invented hill.
+ *
+ * The crest is read over a DISTANCE window, not the previous frame: the map's
+ * DEM is quantised into metre-ish steps, so at 60 fps the ground is identical
+ * for several frames and then jumps in one. A frame-to-frame rise is therefore
+ * 0 exactly when a car crosses the top, and the first version of this step
+ * never launched on real terrain — a 58 mph run over a 107 m → 104 m crest in
+ * San Francisco stayed on the road. Forty metres of samples see the climb the
+ * car really drove, and the drop past the highest of them is the crest.
+ */
+export function stepHillAir(
+  state: HillAirState,
+  groundM: number,
+  mph: number,
+  dtSec: number,
+): HillAirState {
+  const dt = clamp(dtSec, 0, DRIVE.maxFrameSec);
+  const ground = Number.isFinite(groundM) ? groundM : 0;
+  const travelM = Math.abs(Number.isFinite(mph) ? mph : 0) * DRIVE.mphToMetresPerSec * dt;
+  const distanceM = (state.distanceM ?? 0) + travelM;
+  const samples = [...(state.samples ?? []), { distanceM, groundM: ground }].filter(
+    (sample) => sample.distanceM >= distanceM - HILL.windowM,
+  );
+  // Never let a parked car's samples pile up: the window is distance, so a
+  // still frame adds a point at the same distance and trims none.
+  if (samples.length > 400) {
+    samples.splice(0, samples.length - 400);
+  }
+
+  // The highest ground in the window, and the lowest ground before it: the climb
+  // the crest ended. A peak at the newest sample is a car still going up.
+  let peakAt = 0;
+  for (let index = 1; index < samples.length; index += 1) {
+    if (samples[index].groundM > samples[peakAt].groundM) peakAt = index;
+  }
+  let lowBefore = samples[peakAt].groundM;
+  for (let index = 0; index < peakAt; index += 1) {
+    lowBefore = Math.min(lowBefore, samples[index].groundM);
+  }
+  const climbM = samples[peakAt].groundM - lowBefore;
+  const dropM = samples[peakAt].groundM - ground;
+  const climbSeconds = Math.max(dt, (distanceM - samples[0].distanceM) / Math.max(1, Math.abs(mph) * DRIVE.mphToMetresPerSec));
+  const rise = clamp(climbM / climbSeconds, -30, 30);
+  let airborne = state.airborne;
+  let climbMps = state.climbMps;
+  let absolute = ground + Math.max(0, state.altitudeM);
+
+  if (!airborne && peakAt < samples.length - 1) {
+    const crest = climbM >= HILL.riseM && dropM >= HILL.dropM && rise >= HILL.riseM;
+    if (crest && Math.abs(mph) >= HILL.minMph) {
+      airborne = true;
+      // The hilltop is where the car was; the ground has already fallen.
+      absolute = samples[peakAt].groundM;
+      climbMps = clamp(rise, 0.5, HILL.maxLaunchMps);
+    }
+  }
+
+  if (airborne) {
+    climbMps -= HILL.gravityMps2 * dt;
+    absolute += climbMps * dt;
+    if (absolute <= ground) {
+      absolute = ground;
+      airborne = false;
+      climbMps = 0;
+    }
+  } else {
+    absolute = ground;
+  }
+
+  return {
+    airborne,
+    altitudeM: Math.max(0, absolute - ground),
+    climbMps,
+    groundM: ground,
+    riseMps: rise,
+    distanceM,
+    samples,
+  };
+}
+
 export function speedLine(mph: number): string {
   const speed = clamp(mph, -DRIVE.reverseMph, DRIVE.maxMph);
   const shown = Math.round(Math.abs(speed));
