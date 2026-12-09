@@ -367,9 +367,13 @@ try {
   // The 3D layer exists once the page has painted a frame; the inspection
   // camera jumps to the car on that same paint.
   await enterSoloDrive(page);
+  // The second argument is the page function's OWN argument, and the options
+  // are third: passing `{ timeout }` here quietly left the 30 s default in
+  // place, which a GPU-less runner spends before the basement tiles land.
   await page.waitForFunction(
     () => (document.querySelector('#drive-hud')?.getAttribute('data-extrusions') ?? '').includes('building-3d'),
-    { timeout: 60_000 },
+    null,
+    { timeout: 120_000 },
   );
   // Let the chase camera settle and the tiles under the car arrive.
   await page.waitForTimeout(6000);
@@ -409,7 +413,8 @@ try {
       (document.querySelector('#drive-hud')?.getAttribute('data-extrusions') ?? '').includes(
         'building-3d',
       ),
-    { timeout: 60_000 },
+    null,
+    { timeout: 120_000 },
   );
   // Let the night facades paint and the tiles under them arrive.
   await nightPage.waitForTimeout(9000);
