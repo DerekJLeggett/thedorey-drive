@@ -103,6 +103,14 @@ export function battleName(state: BattleState, id: string): string {
   if (id === state.selfId) {
     return 'you';
   }
+  // The lake's guns are a shooter with no player row of their own.
+  if (id === 'arizona') {
+    return 'the USS Arizona';
+  }
+  // Police rounds are fired by the room's cruisers, which have no player row.
+  if (id === 'police') {
+    return 'the police';
+  }
   return state.players.find((player) => player.id === id)?.name ?? 'another driver';
 }
 
@@ -195,7 +203,7 @@ export function battleAnswer(intent: BattleIntent, state: BattleState): string |
       return 'Alerts on.';
 
     case 'help':
-      return 'Ask status, score, who is near, who hit me, the monster, or players. Say quiet to silence alerts.';
+      return 'Ask status, score, who is near, who hit me, the monster, players, or directions to the nearest hospital. Say quiet to silence alerts.';
 
     case 'status': {
       if (!self) {

@@ -20,12 +20,13 @@
  * energy VAD cuts utterances out of the mic stream and the same on-device
  * Whisper hears them.
  */
-import { Injectable, effect, inject, signal } from '@angular/core';
+import { Injectable, computed, effect, inject, signal, untracked } from '@angular/core';
 
 import { isBossId } from '../components/drive/boss-model';
 import { NativeBridgeService } from './native-bridge.service';
 import { MultiplayerService } from './multiplayer.service';
 import {
+  HIT_DAMAGE,
   battleAnswer,
   battleName,
   parseBattleIntent,
@@ -33,6 +34,32 @@ import {
   taggedAlert,
 } from './battle-voice.util';
 import type { BattleState } from './battle-voice.util';
+import {
+  USS_ARIZONA_BERTH,
+  USS_ARIZONA_GUN_RANGE_M,
+} from '../components/drive/battleship';
+import {
+  SNAPSHOT_SECONDS,
+  assistantContacts,
+  assistantShip,
+  collisionCallout,
+  directionsAnswer,
+  directionsQuestion,
+  encouragement,
+  incomingCallout,
+  incomingThreat,
+  lockCallout,
+  policeWarning,
+  trafficAhead,
+} from './battle-assistant.util';
+import type {
+  AssistantAlert,
+  AssistantBriefing,
+  AssistantPlace,
+  AssistantPose,
+  DirectionsPose,
+  ShotMotion,
+} from './battle-assistant.util';
 import { isSleepPhrase, stripWakePhrase, wakeGreeting } from './voice-wake';
 import { EnergyVad } from './voice-vad';
 import type { Utterance } from './voice-vad';
@@ -154,6 +181,47 @@ export class BattleVoiceService {
   readonly lastAnswer = signal('');
   readonly alertsMuted = signal(readMuted());
   /**
+   * The assistant's latest urgent line, for the windshield and for a screen
+   * reader. It clears itself after a few seconds; the contacts below do not.
+   */
+  readonly alert = signal<AssistantAlert | null>(null);
+  /**
+   * The whole briefing: the radar's contacts in the driver's frame, paint and
+   * score, and the one thing that needs attention now.
+   *
+   * It is derived from the ROOM's snapshot, not from a second radar: `lock` is
+   * the turret's own contact, and every range and clock angle is the same
+   * geometry the scope draws.
+   */
+  readonly briefing = computed<AssistantBriefing>(() => {
+    const self = this.multiplayer.self();
+    const police: AssistantPose[] = this.multiplayer.police().map((unit) => ({
+      id: unit.id,
+      name: 'Police',
+      lat: unit.lat,
+      lon: unit.lon,
+      bearing: unit.bearing,
+      altitude: 0,
+      mode: 'drive',
+      health: 1,
+      speedMph: unit.speedMph,
+    }));
+    const all = assistantContacts(
+      self,
+      [...this.multiplayer.players(), ...police],
+      self?.lock ?? null,
+      10,
+    );
+    return {
+      contacts: all.slice(0, 3),
+      contactCount: all.length,
+      ship: assistantShip(self, USS_ARIZONA_BERTH, USS_ARIZONA_GUN_RANGE_M),
+      paint: self ? Math.max(0, Math.round(self.health)) : null,
+      score: self?.score ?? null,
+      alert: this.alert(),
+    };
+  });
+  /**
    * The hosted page's hands-free loop. The desktop app does not need one: its
    * global "Hey Dorey" assistant already owns the microphone there, and battle
    * questions are routed into this page (see `voice-battle-question`).
@@ -170,6 +238,26 @@ export class BattleVoiceService {
   private foeWasAloft = false;
   /** The last monster seen, so a fall can name it after its row is gone. */
   private foeName = 'The monster';
+  /** Balls already warned about, by id, so one shot is one warning. */
+  private warnedShots = new Set<number>();
+  /** Where each ball was on the previous snapshot, for its velocity. */
+  private shotTrack = new Map<
+    number,
+    { lat: number; lon: number; altitude: number; tick: number }
+  >();
+  private lastLockId: string | null = null;
+  private lastTrafficId: string | null = null;
+  private lastTrafficAtMs = 0;
+  private lastPoliceId: string | null = null;
+  private lastPoliceAtMs = 0;
+  /** The places the road read found, and the pose directions are measured from. */
+  private places: AssistantPlace[] = [];
+  private placePose: DirectionsPose | null = null;
+  private lastPlacesRef: readonly unknown[] | null = null;
+  private hitStreak = 0;
+  private lastPaint: number | null = null;
+  private lastFoeHealth: number | null = null;
+  private alertTimer: ReturnType<typeof setTimeout> | null = null;
 
   private handsFreeStream: MediaStream | null = null;
   private handsFreeContext: AudioContext | null = null;
@@ -204,6 +292,14 @@ export class BattleVoiceService {
       if (!selfId) {
         this.seeded = false;
         this.foeWasAloft = false;
+        this.hitStreak = 0;
+        this.lastPaint = null;
+        this.lastFoeHealth = null;
+        this.lastLockId = null;
+        this.lastTrafficId = null;
+        this.lastPoliceId = null;
+        this.shotTrack.clear();
+        this.warnedShots.clear();
         return;
       }
 
@@ -211,6 +307,8 @@ export class BattleVoiceService {
         this.seeded = true;
         this.lastSplatId = splats.reduce((best, splat) => Math.max(best, splat.id), 0);
         this.foeWasAloft = players.some((player) => isBossId(player.id));
+        this.lastPaint = self ? Math.max(0, Math.round(self.health)) : null;
+        this.lastFoeHealth = players.find((player) => isBossId(player.id))?.health ?? null;
         return;
       }
 
@@ -222,20 +320,197 @@ export class BattleVoiceService {
         );
         const tagged = fresh.filter((splat) => splat.victim === selfId).pop();
         if (tagged) {
-          this.announce(
-            taggedAlert(this.nameOf(tagged.shooter), Math.max(0, Math.round(self?.health ?? 0))),
+          const base = taggedAlert(
+            this.nameOf(tagged.shooter),
+            Math.max(0, Math.round(self?.health ?? 0)),
           );
+          // A police round is the one hit whose cost the paint line does not
+          // show: say the point out loud, because the scoreboard can be busy
+          // climbing on laps while the cruiser behind is taking it back.
+          const line =
+            tagged.shooter === 'police'
+              ? `${base.replace(/\.$/, '')} — one point gone.`
+              : base;
+          this.showAlert(line, 'warn', 5_000);
+          this.announce(line, 700);
+        }
+        // A hit BY this driver is encouragement; a hit ON them is a warning.
+        // Splats are the room's own record, so this cannot congratulate a shot
+        // that missed.
+        const scored = fresh.filter(
+          (splat) => splat.shooter === selfId && splat.victim !== selfId,
+        );
+        if (scored.length) {
+          this.hitStreak += scored.length;
+          const line = encouragement(
+            this.nameOf(scored[scored.length - 1].victim),
+            this.hitStreak,
+          );
+          this.showAlert(line, 'hit', 3_400);
+          this.announce(line, 1_100);
         }
       }
+
+      const paint = self ? Math.max(0, Math.round(self.health)) : null;
+      if (
+        paint !== null &&
+        this.lastPaint !== null &&
+        paint > 0 &&
+        paint <= HIT_DAMAGE &&
+        this.lastPaint > HIT_DAMAGE
+      ) {
+        const line = 'Paint critical — one more hit wrecks you.';
+        this.showAlert(line, 'warn', 5_000);
+        this.announce(line, 900);
+      }
+      this.lastPaint = paint;
 
       const foe = players.find((player) => isBossId(player.id));
       const aloft = foe !== null;
       if (foe) {
         this.foeName = foe.name;
       }
+      // A foe has no splat row (its paint is in the air), so a health drop is
+      // how the room says it was hit. `lastHitBy` is the credit.
+      if (
+        foe &&
+        this.foeWasAloft &&
+        this.lastFoeHealth !== null &&
+        foe.health < this.lastFoeHealth
+      ) {
+        if (foe.lastHitBy === selfId) {
+          this.hitStreak += 1;
+          const line = encouragement(foe.name, this.hitStreak);
+          this.showAlert(line, 'hit', 3_400);
+          this.announce(line, 1_100);
+        } else {
+          this.showAlert(
+            `${foe.name} is hit — ${Math.round(foe.health)} percent paint left.`,
+            'warn',
+            3_200,
+          );
+        }
+      }
+      this.lastFoeHealth = foe ? foe.health : null;
       if (aloft !== this.foeWasAloft) {
         this.foeWasAloft = aloft;
         this.announce(foeAlert(aloft, this.foeName));
+      }
+    });
+
+    // The per-snapshot read: where the contacts are, whether a ball is about to
+    // arrive, and whether the car in front is closing. This runs on the room's
+    // tick, not the render loop, so a warning is one snapshot old at worst.
+    effect(() => {
+      const self = this.multiplayer.self();
+      const shots = this.multiplayer.shots();
+      const tick = this.multiplayer.snapshotTick();
+      const players = this.multiplayer.players();
+      const policeUnits = this.multiplayer.police();
+      if (!self || self.health <= 0) {
+        this.shotTrack.clear();
+        this.warnedShots.clear();
+        this.lastLockId = null;
+        this.lastTrafficId = null;
+        return;
+      }
+
+      const next = new Map<
+        number,
+        { lat: number; lon: number; altitude: number; tick: number }
+      >();
+      const motions: ShotMotion[] = [];
+      for (const shot of shots) {
+        if (shot.shooter === self.id) {
+          continue;
+        }
+        const previous = this.shotTrack.get(shot.id);
+        if (previous && tick > previous.tick) {
+          const seconds = (tick - previous.tick) * SNAPSHOT_SECONDS;
+          if (seconds > 0) {
+            motions.push({
+              shot,
+              east:
+                ((shot.lon - previous.lon) *
+                  111_320 *
+                  Math.cos((self.lat * Math.PI) / 180)) /
+                seconds,
+              north: ((shot.lat - previous.lat) * 111_320) / seconds,
+              up: ((Number(shot.altitude) || 0) - previous.altitude) / seconds,
+            });
+          }
+        }
+        next.set(shot.id, {
+          lat: shot.lat,
+          lon: shot.lon,
+          altitude: Number(shot.altitude) || 0,
+          tick,
+        });
+      }
+      this.shotTrack = next;
+      for (const id of [...this.warnedShots]) {
+        if (!next.has(id)) {
+          this.warnedShots.delete(id);
+        }
+      }
+
+      const incoming = incomingThreat(self, motions);
+      if (incoming && !this.warnedShots.has(incoming.id)) {
+        this.warnedShots.add(incoming.id);
+        const line = incomingCallout(incoming);
+        this.showAlert(line, 'incoming', 3_600);
+        this.announce(line, 800);
+      }
+
+      const traffic = trafficAhead(self, players);
+      const now = Date.now();
+      if (
+        traffic &&
+        (traffic.id !== this.lastTrafficId || now - this.lastTrafficAtMs > 6_000)
+      ) {
+        this.lastTrafficId = traffic.id;
+        this.lastTrafficAtMs = now;
+        const line = `Traffic ahead — ${traffic.rangeText}, ${traffic.clock}. ${traffic.advice}.`;
+        this.showAlert(line, 'collision', 3_200);
+        this.announce(line, 2_400);
+      }
+
+      const patrol = policeWarning(
+        self,
+        policeUnits.map((unit) => ({
+          id: unit.id,
+          name: 'Police',
+          lat: unit.lat,
+          lon: unit.lon,
+          bearing: unit.bearing,
+          altitude: 0,
+          speedMph: unit.speedMph,
+        })),
+        90,
+      );
+      if (
+        patrol &&
+        patrol.speedMph > 5 &&
+        (patrol.id !== this.lastPoliceId || now - this.lastPoliceAtMs > 6_000)
+      ) {
+        this.lastPoliceId = patrol.id;
+        this.lastPoliceAtMs = now;
+        const line = `Police closing — ${patrol.rangeText}, ${patrol.clock}.`;
+        this.showAlert(line, 'warn', 4_200);
+        this.announce(line, 2_500);
+      }
+
+      const lock = self.lock ?? null;
+      if (lock !== this.lastLockId) {
+        this.lastLockId = lock;
+        if (lock) {
+          const contact = assistantContacts(self, players, lock, 1)[0];
+          if (contact) {
+            const line = lockCallout(contact);
+            this.showAlert(`LOCK — ${line}`, 'contact', 5_000);
+            this.announce(line, 7_000);
+          }
+        }
       }
     });
   }
@@ -668,6 +943,12 @@ export class BattleVoiceService {
     // paint"), and the parsers want the question, not the address.
     const match = stripWakePhrase(heard);
     const words = match.woken && match.rest ? match.rest : heard;
+    // Directions are the page's map, not the room's snapshot. They work in solo
+    // and in a room, so they are answered before the battle-intent parser.
+    if (directionsQuestion(words)) {
+      this.speakAnswer(directionsAnswer(words, this.placePose, this.places));
+      return;
+    }
     const intent = parseBattleIntent(words);
     if (intent === 'quiet') {
       this.setMuted(true);
@@ -687,19 +968,97 @@ export class BattleVoiceService {
     this.speakAnswer(answer);
   }
 
+  /**
+   * A collision the page's own map found, said while it is happening.
+   *
+   * The room has no buildings, so this is the one warning the page reports into
+   * the assistant rather than deriving from a snapshot. It is still shown when
+   * the voice alerts are muted: muting is about the speaker, not the glass.
+   */
+  /**
+   * The places on this street and the pose directions are measured from.
+   *
+   * Called from the page's own layout loop, so the reference check keeps a
+   * 60 Hz call from rebuilding the list; the pose is a small assignment. The
+   * page owns the map read, which is why the assistant is handed the result
+   * rather than trying to read OSM itself.
+   */
+  setPlaces(
+    places: readonly { id: string; name: string | null; kind: string; lat: number; lon: number }[],
+    pose: DirectionsPose | null,
+  ): void {
+    if (places !== this.lastPlacesRef) {
+      this.lastPlacesRef = places;
+      this.places = places.map((place) => ({
+        id: place.id,
+        name: place.name ?? '',
+        kind: place.kind,
+        lat: place.lat,
+        lon: place.lon,
+      }));
+    }
+    this.placePose = pose;
+  }
+
+  reportCollision(kind: 'building' | 'traffic', reverse = 'reverse'): void {
+    const line = collisionCallout(kind, reverse);
+    this.showAlert(line, 'collision', 5_000);
+    this.announce(line, 1_200);
+  }
+
   private speakAnswer(text: string): void {
     this.lastAnswerText = text;
     this.lastAnswer.set(text);
     this.speak(text);
   }
 
+  /**
+   * Put a line on the glass. A higher-priority alert already less than a second
+   * old is not replaced by a lower one, so a contact callout cannot bury an
+   * incoming ball; the timer clears the line so a warning does not sit there
+   * for the rest of the race.
+   */
+  private showAlert(
+    text: string,
+    tone: AssistantAlert['tone'],
+    ttlMs = 4_500,
+  ): void {
+    const priority: Record<AssistantAlert['tone'], number> = {
+      contact: 1,
+      hit: 2,
+      warn: 2,
+      collision: 3,
+      incoming: 4,
+    };
+    // `untracked`: this is called from effects, and a warning must not make the
+    // snapshot effect depend on the warning it just raised.
+    const current = untracked(this.alert);
+    const now = Date.now();
+    if (
+      current &&
+      now - current.atMs < 900 &&
+      priority[current.tone] > priority[tone]
+    ) {
+      return;
+    }
+    this.alert.set({ text, tone, atMs: now });
+    if (this.alertTimer) {
+      clearTimeout(this.alertTimer);
+    }
+    this.alertTimer = setTimeout(() => {
+      if (this.alert()?.atMs === now) {
+        this.alert.set(null);
+      }
+    }, ttlMs);
+  }
+
   /** An automatic callout, unless alerts are off or the last one was a moment ago. */
-  private announce(text: string): void {
+  private announce(text: string, minGapMs = ALERT_GAP_MS): void {
     if (this.alertsMuted()) {
       return;
     }
     const now = Date.now();
-    if (now - this.lastAlertAtMs < ALERT_GAP_MS) {
+    if (now - this.lastAlertAtMs < minGapMs) {
       return;
     }
     this.lastAlertAtMs = now;

@@ -5,6 +5,8 @@ import {
   AIM_CONE_DEG,
   CAR_CLEAR_M,
   FLY_BANK_DEG,
+  JUMP_HEIGHT_M,
+  JUMP_MIN_MPH,
   FLY_MAX_ALT_M,
   FLY_MIN_ALT_M,
   FLY_PITCH_DEG,
@@ -14,7 +16,10 @@ import {
   MATCH_TICKS,
   MAX_PLAYERS,
   MAX_SPEED_MPH,
+  MUZZLE_HEIGHT_M,
   RoomHub,
+  SHOT_GRAVITY_MPS2,
+  SHOT_SPEED_MPS,
   TICK_MS,
   applyInput,
   bankOf,
@@ -26,6 +31,7 @@ import {
   enter,
   interceptSeconds,
   integrateTo,
+  launchPitchDeg,
   matchRow,
   metresBetween,
   modeOf,
@@ -127,10 +133,14 @@ test('a car cannot be driven through another car, but can leave the grid', () =>
 });
 
 test('a flier banks with its turn, and the room publishes it', () => {
+  // The coordinated turn: tan(bank) = v·ω/g. Below the ceiling that is the
+  // number itself; at any real speed the turn needs more than the ceiling, and
+  // the roll stops there rather than reading as a roll.
   assert.equal(bankOf(0, 80), 0);
-  assert.equal(bankOf(1, 80), FLY_BANK_DEG);
-  assert.equal(bankOf(-1, 80), -FLY_BANK_DEG);
-  assert.ok(Math.abs(bankOf(1, 20)) < FLY_BANK_DEG, 'a slow plane barely banks');
+  assert.equal(bankOf(45, 2), 9.1, 'a slow plane barely banks');
+  assert.equal(bankOf(30, 80), FLY_BANK_DEG);
+  assert.equal(bankOf(-30, 80), -FLY_BANK_DEG);
+  assert.ok(Math.abs(bankOf(45, 2)) < FLY_BANK_DEG);
 
   // Held full right, the roll reaches the SNAPSHOT: this row is what lets every
   // other page draw the bank instead of a level plane turning sideways.
@@ -143,6 +153,36 @@ test('a flier banks with its turn, and the room publishes it', () => {
   const row = snapshot(room).players.find((player) => player.id === flier.id);
   assert.ok(row.roll > 5, `rolled ${row.roll}`);
   assert.ok(Math.abs(row.roll) <= FLY_BANK_DEG, `rolled ${row.roll}`);
+});
+
+test('a car hops off its own kicker and lands again', () => {
+  const room = createRoom();
+  const car = seat(room, 'Ace', 33.45, -112.07, 0);
+  applyInput(room, car.id, { kind: 'input', throttle: true, seq: 1 }, 1_000);
+  for (let step = 0; step < 60; step += 1) {
+    stepRoom(room, 1_000);
+  }
+  assert.ok(
+    room.players.get(car.id).player.speedMph >= JUMP_MIN_MPH,
+    'the car is rolling before it is asked to hop',
+  );
+
+  applyInput(room, car.id, { kind: 'input', throttle: true, jump: true, seq: 2 }, 1_100);
+  stepRoom(room, 1_100);
+  assert.ok(room.players.get(car.id).player.altitude > 0.5, 'the kicker leaves the road');
+
+  // It comes back down to the height/apex-time arc, and the button still held
+  // does not relaunch it on landing.
+  let peak = 0;
+  for (let step = 0; step < 80; step += 1) {
+    stepRoom(room, 1_100);
+    peak = Math.max(peak, room.players.get(car.id).player.altitude);
+  }
+  assert.ok(
+    peak >= JUMP_HEIGHT_M - 0.6 && peak <= JUMP_HEIGHT_M + 0.2,
+    `the hop peaked at ${peak.toFixed(2)} m`,
+  );
+  assert.equal(room.players.get(car.id).player.altitude, 0);
 });
 
 test('metres and bearings use the same local frame as the room', () => {
@@ -269,6 +309,28 @@ test('a ball fired at nothing lands without a splat', () => {
 test('an intercept is the smaller positive root, or none for a pulling-away target', () => {
   assert.ok(Math.abs(interceptSeconds(10, 0, 0, 0, 60) - 1 / 6) < 1e-9);
   assert.equal(interceptSeconds(0, 0, 100, 0, 60), null);
+});
+
+test('a shot’s elevation is solved for the point it is aimed at', () => {
+  // A bird 25 m down the road, 5.85 m above the muzzle: the arc has to pass
+  // THROUGH that point, which is the whole difference from the fixed 3° lob.
+  const rise = 5.85;
+  const pitch = launchPitchDeg(25, rise);
+  assert.ok(pitch !== null && pitch > 0, 'a target above the muzzle is a climb');
+  const radians = (pitch * Math.PI) / 180;
+  const flight = 25 / (SHOT_SPEED_MPS * Math.cos(radians));
+  const height =
+    MUZZLE_HEIGHT_M +
+    SHOT_SPEED_MPS * Math.sin(radians) * flight -
+    0.5 * SHOT_GRAVITY_MPS2 * flight * flight;
+  assert.ok(
+    Math.abs(height - (MUZZLE_HEIGHT_M + rise)) < 0.05,
+    `the ball flies through the aim point (${height.toFixed(2)} m)`,
+  );
+  // A car's flank is a flat shot, not a lob, which is what makes it reach.
+  const flat = launchPitchDeg(20, -0.15);
+  assert.ok(flat !== null && Math.abs(flat) < 3);
+  assert.equal(launchPitchDeg(0, 1), null, 'there is no arc to nowhere');
 });
 
 test('crossing the last checkpoint pays a lap and puts the car on the grid', () => {

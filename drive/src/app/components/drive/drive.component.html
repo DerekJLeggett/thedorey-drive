@@ -5,10 +5,10 @@
 >
   <header class="drive-head">
     <div>
-      <h1 id="drive-heading">Terrain drive</h1>
+      <h1 id="drive-heading">Street drive</h1>
       <p class="drive-sub">
-        Drive a real road through OpenStreetMap buildings and AWS elevation
-        tiles. Choose a point, load a route, then steer with the arrows.
+        Pick a city and a ride. No account, no name, no contact details — the
+        only thing players share is paintballs.
       </p>
     </div>
   </header>
@@ -87,6 +87,131 @@
     @if (message(); as note) {
       <p class="drive-message" role="alert">{{ note }}</p>
     }
+
+    @if (!sequence().length) {
+      <section class="drive-start" aria-labelledby="drive-start-heading">
+        <div class="drive-start__hero">
+          <h2 id="drive-start-heading">Choose a ride</h2>
+          <p class="drive-start__privacy">
+            Nobody signs in and no name is ever asked for. Players share the
+            street and their paintballs — not an identity, an email or a
+            real-world location.
+          </p>
+        </div>
+
+        <div class="drive-start__cards">
+          <article class="drive-card" aria-labelledby="drive-card-solo">
+            <h3 id="drive-card-solo">Explore a city</h3>
+            <p class="drive-card__lead">
+              Solo — no other players. Drive the streets or fly over them at
+              your own pace.
+            </p>
+            <div class="drive-start__cities" role="group" aria-label="City">
+              @for (place of presets; track place.name) {
+                <button
+                  type="button"
+                  class="drive-chip"
+                  [attr.aria-pressed]="soloCity().name === place.name"
+                  [disabled]="roamBusy()"
+                  (click)="chooseSoloCity(place)"
+                >{{ place.name }}</button>
+              }
+            </div>
+            <div class="drive-start__buttons">
+              <button
+                type="button"
+                id="drive-start-solo-drive"
+                class="drive-btn drive-btn--go"
+                [disabled]="roamBusy()"
+                (click)="startSolo('drive')"
+              >🚗 Drive solo</button>
+              <button
+                type="button"
+                id="drive-start-solo-fly"
+                class="drive-btn"
+                [disabled]="roamBusy()"
+                (click)="startSolo('fly')"
+                title="Fly over the chosen city — Up/Down climb and descend"
+              >✈ Fly solo</button>
+            </div>
+            <p class="drive-hint">
+              {{ soloCity().name }} · {{ roamBusy() ? 'building the street…' : 'a real OpenStreetMap road' }}
+            </p>
+          </article>
+
+          <article class="drive-card drive-card--melee" aria-labelledby="drive-card-melee">
+            <h3 id="drive-card-melee">Join the melee</h3>
+            <p class="drive-card__lead">
+              The map in rotation right now. A round runs five minutes, then the
+              street changes — join late and you join the round that is on.
+            </p>
+            <p class="drive-start__room" role="status">
+              {{ roomPreviewText() || 'Looking for the room…' }}
+            </p>
+            @if (match(); as round) {
+              <p class="drive-start__clock">
+                @if (round.state === 'live') {
+                  ⏱ Round {{ round.round }} · {{ matchClock() }} left
+                } @else if (round.winner) {
+                  🏁 Round {{ round.round }} went to {{ round.winner.name }}
+                } @else {
+                  🏁 Between rounds
+                }
+              </p>
+            }
+            <div class="drive-start__buttons">
+              <button
+                type="button"
+                id="drive-start-melee-drive"
+                class="drive-btn drive-btn--go"
+                [disabled]="roamBusy()"
+                (click)="startMelee('drive')"
+              >🚗 Drive</button>
+              <button
+                type="button"
+                id="drive-start-melee-fly"
+                class="drive-btn"
+                [disabled]="roamBusy()"
+                (click)="startMelee('fly')"
+                title="Join the round in the air — 180 mph ceiling"
+              >✈ Fly</button>
+            </div>
+            <p class="drive-hint">
+              Paintballs and points only. Nothing in the room names who you are.
+            </p>
+          </article>
+        </div>
+
+        <div class="drive-start__foot">
+          <button
+            type="button"
+            class="drive-btn drive-btn--quiet"
+            id="drive-controls-open"
+            (click)="openControls('keys')"
+          >⚙ Controls &amp; keys</button>
+          @if (controllerName(); as controller) {
+            <span class="drive-controller" role="status">🎮 {{ controller }} connected</span>
+          } @else {
+            <span class="drive-controller drive-controller--off">
+              🎮 Xbox, keyboard or touch
+            </span>
+          }
+        </div>
+        <p class="drive-hint">
+          On a touch screen two sticks appear over the street: the left one
+          steers and pedals, the right one looks, and Fire is the button beside
+          it. Every key and controller button can be changed in Controls.
+        </p>
+      </section>
+    }
+
+    <!--
+      The old setup form is still here, folded away: a person who wants an
+      exact corner, a saved street, an Overture extract or the road alerts can
+      open it, and a person who just wants to play never sees it.
+    -->
+    <details class="drive-start__advanced" id="drive-advanced">
+      <summary>More setup: an exact point, saved streets, buildings and road alerts</summary>
 
     <section class="drive-panel" aria-labelledby="drive-where-heading">
       <h2 id="drive-where-heading">Where</h2>
@@ -224,6 +349,8 @@
       </section>
     }
 
+    </details>
+
     <section class="drive-panel drive-panel--stage" aria-labelledby="drive-stage-heading">
       <div class="drive-stage-head">
         <h2 id="drive-stage-heading">3D terrain</h2>
@@ -237,7 +364,7 @@
             id="drive-setup"
             (click)="leaveDrive()"
           >
-            ← Setup
+            {{ menuLabel }}
           </button>
         }
         @if (multiplayer.status() === 'off' && (sequence().length || roomHasRoute())) {
@@ -273,13 +400,6 @@
                 {{ preview }}
               </p>
             }
-            <input
-              aria-label="Multiplayer display name"
-              maxlength="18"
-              [value]="playerName()"
-              (input)="onPlayerName($event)"
-              placeholder="Driver"
-            />
             <button
               type="button"
               class="drive-btn drive-btn--go"
@@ -340,6 +460,27 @@
             (click)="toggleFreeLook()"
             title="Turn the camera on the car without moving it: drag the map (or Q/E and R/F) to the horizon, the ground and the whole circle"
           >👁 Free look</button>
+          <button
+            type="button"
+            id="drive-jump"
+            class="drive-chip"
+            (click)="jump.set(true)"
+            title="Hop the car off the road — a press at speed (J, or B on a pad)"
+          >⤒ Jump</button>
+          @if (multiplayer.online()) {
+            <!-- The turret's mode, where the driver can reach it: manual, the
+                 nearest car, or the street's own foe. The same cycle is T and
+                 the pad's Y. -->
+            <button
+              type="button"
+              id="drive-turret"
+              class="drive-chip"
+              [attr.aria-pressed]="turretMode() !== 'manual'"
+              [attr.data-turret-mode]="turretMode()"
+              (click)="cycleTurretMode()"
+              title="The roof turret: manual follows the view; the radar takes the nearest car or the phoenix (T, or Y on a pad)"
+            >{{ turretLabel() }}</button>
+          }
           @if (lookActive()) {
             <button
               type="button"
@@ -349,6 +490,13 @@
               title="Aim back down the road without leaving free look"
             >↺ Down the road</button>
           }
+          <button
+            type="button"
+            id="drive-controls-chip"
+            class="drive-chip"
+            (click)="openControls('keys')"
+            title="Change the keyboard keys or the controller buttons"
+          >⚙ Controls</button>
           <button
             type="button"
             id="drive-sound"
@@ -380,19 +528,6 @@
               ', so the cars are flat dots. Press to draw 3D models anyway — remembered for this box'
             "
           >🧊 Draw 3D cars</button>
-        }
-        <span class="drive-modes__label">Facade</span>
-        @for (tone of facadeTones; track tone.key) {
-          <button
-            type="button"
-            class="drive-chip"
-            [id]="'drive-facade-' + tone.key"
-            [attr.aria-pressed]="facadeTone() === tone.key"
-            (click)="setFacadeTone(tone.key)"
-            [title]="'Build this street from ' + tone.key + ' — both facade layers take the material, in two shades'"
-          >
-            {{ tone.label }}
-          </button>
         }
         <span class="drive-modes__label">Light</span>
         <button
@@ -525,7 +660,7 @@
 
         @if (!sequence().length) {
           <div class="drive-stage__empty">
-            <p>Choose a point above and press Roam here, or pick a route.</p>
+            <p>Choose a city above, then drive or fly.</p>
           </div>
         }
 
@@ -545,6 +680,17 @@
               <p class="drive-boss__rule">
                 Paint it apart together — every hit it lands takes a point from you.
               </p>
+            </aside>
+          }
+          <!-- The lake's own landmark, named where it can be seen: a plaque, not
+               a HUD chip. It says what she is and what her guns do, because the
+               page draws her either way and a driver deserves to know that the
+               grey shape out there is shooting. -->
+          @if (shipNearby()) {
+            <aside class="drive-plaque" aria-label="USS Arizona">
+              <strong>USS Arizona (BB-39)</strong>
+              <span>608 ft · at anchor in Tempe Town Lake</span>
+              <p>Her main battery covers the water. A hit from it costs a point — and she cannot be painted apart.</p>
             </aside>
           }
           @if (roomPlayers().length) {
@@ -677,9 +823,122 @@
                     >{{ glass.altitude }}</span>
                   </div>
                 </div>
+                @if (glass.turret !== null) {
+                  <div class="drive-windshield__row drive-windshield__row--turret">
+                    <div class="drive-windshield__cell">
+                      <span class="drive-windshield__label">Turret</span>
+                      <span
+                        class="drive-windshield__value drive-windshield__value--small"
+                        [attr.data-windshield-turret]="glass.turret"
+                        [attr.data-windshield-auto]="glass.auto ? '1' : '0'"
+                        [attr.data-windshield-lock]="glass.lock"
+                        [attr.data-windshield-mode]="glass.mode"
+                      >{{ glass.turret }}° · {{ glass.turretMode }}</span>
+                    </div>
+                    <div class="drive-windshield__cell drive-windshield__cell--radar">
+                      <span class="drive-windshield__label">
+                        Radar · {{ glass.lock ? 'lock' : 'scan' }}
+                      </span>
+                      <span class="drive-windshield__scope">
+                        <span class="drive-windshield__ring"></span>
+                        <span class="drive-windshield__sweep"></span>
+                        <span class="drive-windshield__nose"></span>
+                        @for (contact of glass.contacts; track contact.id) {
+                          <span
+                            class="drive-windshield__blip"
+                            [class.drive-windshield__blip--hot]="contact.hot"
+                            [class.drive-windshield__blip--foe]="contact.foe"
+                            [class.drive-windshield__blip--near]="contact.near"
+                            [style.left.%]="50 + contact.x"
+                            [style.top.%]="50 + contact.y"
+                            [attr.data-metres]="contact.metres"
+                          ></span>
+                        }
+                      </span>
+                    </div>
+                  </div>
+                }
+                @if (glass.air) {
+                  <div class="drive-windshield__row drive-windshield__row--turret">
+                    <div class="drive-windshield__cell">
+                      <span class="drive-windshield__label">Air</span>
+                      <span
+                        class="drive-windshield__value drive-windshield__value--small"
+                        [attr.data-windshield-air]="glass.air"
+                      >{{ glass.air }}</span>
+                    </div>
+                  </div>
+                }
+                @if (battle.briefing(); as brief) {
+                  @if (brief.alert || brief.contacts.length || brief.paint !== null) {
+                    <div
+                      class="drive-windshield__assistant"
+                      [attr.data-tone]="brief.alert?.tone ?? 'idle'"
+                      [attr.data-windshield-assistant]="brief.contacts.length"
+                    >
+                      <div class="drive-windshield__assistant-head">
+                        <span class="drive-windshield__assistant-title">◈ Battle assistant</span>
+                        @if (brief.paint !== null) {
+                          <span
+                            class="drive-windshield__assistant-paint"
+                            [attr.data-assistant-paint]="brief.paint"
+                          >{{ brief.paint }} paint · {{ brief.score }} pts</span>
+                        }
+                      </div>
+                      @if (brief.alert; as alert) {
+                        <p
+                          class="drive-windshield__assistant-alert"
+                          [attr.data-assistant-alert]="alert.tone"
+                        >{{ alert.text }}</p>
+                      }
+                      @if (brief.contacts.length) {
+                        <ul class="drive-windshield__assistant-contacts">
+                          @for (contact of brief.contacts; track contact.id) {
+                            <li
+                              [class.drive-windshield__assistant-contact--hot]="contact.hot"
+                              [class.drive-windshield__assistant-contact--foe]="contact.isFoe"
+                              [attr.data-assistant-contact]="contact.id"
+                            >
+                              <span class="drive-windshield__assistant-kind">{{ contact.typeLabel }}</span>
+                              <span class="drive-windshield__assistant-name">{{ contact.name }}</span>
+                              <span class="drive-windshield__assistant-bearing">
+                                {{ contact.clock }} · {{ contact.bearingDeg.toFixed(0) }}°
+                              </span>
+                              <span class="drive-windshield__assistant-elevation">{{ contact.elevationText }}</span>
+                              <span class="drive-windshield__assistant-range">{{ contact.rangeText }}</span>
+                            </li>
+                          }
+                        </ul>
+                        @if (brief.contactCount > brief.contacts.length) {
+                          <p class="drive-windshield__assistant-empty">
+                            +{{ brief.contactCount - brief.contacts.length }} more on scope
+                          </p>
+                        }
+                      } @else if (!brief.alert) {
+                        <p class="drive-windshield__assistant-empty">Radar clear · no contacts</p>
+                      }
+                      @if (brief.ship; as ship) {
+                        <p class="drive-windshield__assistant-ship" [attr.data-assistant-ship]="ship.rangeText">
+                          <span class="drive-windshield__assistant-kind">{{ ship.typeLabel }}</span>
+                          <span class="drive-windshield__assistant-name">{{ ship.name }}</span>
+                          <span>{{ ship.clock }} · {{ ship.bearingDeg.toFixed(0) }}°</span>
+                          <span>{{ ship.rangeText }}</span>
+                          <span class="drive-windshield__assistant-detail">{{ ship.detail }}</span>
+                        </p>
+                      }
+                    </div>
+                  }
+                }
+                <p class="drive-windshield__controls">
+                  {{ controlsText() }}
+                </p>
               </div>
             </div>
           }
+
+          <p class="drive-assistant-sr" role="status" aria-live="polite">
+            {{ battle.alert()?.text ?? '' }}
+          </p>
 
           @if (mirrorOn()) {
             <!-- The rear-view mirror. A carve-out of the picture rather than a
@@ -711,7 +970,7 @@
             [attr.data-lon]="cityHud()?.lon"
             [attr.data-bearing]="cityHud()?.bearing"
             [attr.data-altitude]="altitude().toFixed(1)"
-            [attr.data-flight-altitude]="roomFlying() ? flightAltitude().toFixed(1) : null"
+            [attr.data-flight-altitude]="pilotActive() ? flightAltitude().toFixed(1) : null"
             [attr.data-plane-models]="planeModels()"
             [attr.data-planes]="planeAttitudes()"
             [attr.data-camera]="cameraFrame()"
@@ -735,7 +994,7 @@
               [attr.data-street-width]="streetWidthMetres"
               title="The drawn car is a 4.6 m saloon and this street is 9.2 m of carriageway — the metres OpenStreetMap's buildings are extruded in"
             >🚗 {{ carLengthMetres }} m car · {{ streetWidthMetres }} m street</span>
-            @if (roomFlying()) {
+            @if (pilotActive()) {
               <span class="drive-hud__flight" role="status">✈ {{ flightText() }}</span>
             } @else {
               <span class="drive-hud__altitude">{{ altitudeText() }}</span>
@@ -764,7 +1023,12 @@
               >{{ police }}</span>
             }
             @if (collisionText(); as hit) {
-              <span class="drive-hud__collision" role="status">
+              <span class="drive-hud__collision" role="status" [attr.data-collision]="collision()">
+                @if (collision() === 'building') {
+                  <!-- A wall hit is cleared in reverse, so the chip points at the
+                       pedal that does it rather than only naming the wall. -->
+                  <span class="drive-hud__collision-arrow" aria-hidden="true">↓</span>
+                }
                 {{ hit }}
               </span>
             }
@@ -819,6 +1083,15 @@
                 </span>
               }
             }
+            @if (!multiplayer.playerId() && sequence().length) {
+              <!-- Solo has no room scoreboard. This is the score a police round
+                   takes from, shown in the same corner as the road's tallies. -->
+              <span
+                class="drive-hud__score"
+                role="status"
+                [attr.data-solo-score]="soloScore()"
+              >Solo score {{ soloScore() }} pts</span>
+            }
             @if (poiText(); as places) {
               <span class="drive-hud__places">{{ places }}</span>
             }
@@ -839,98 +1112,171 @@
         }
       </div>
 
-      <div class="drive-pads" aria-label="Drive controls">
-        <button
-          type="button"
-          class="drive-pad drive-pad--left"
-          aria-label="Steer left"
-          [class.drive-pad--on]="left()"
-          (pointerdown)="hold('left', true)"
-          (pointerup)="hold('left', false)"
-          (pointerleave)="hold('left', false)"
-          (pointercancel)="hold('left', false)"
+      <!--
+        Touch: two sticks rather than a D-pad. The left one steers and pedals,
+        the right one looks, and Fire sits between them at the thumb that is
+        not steering. Hidden on a mouse-and-keyboard screen by the stylesheet.
+      -->
+      <div class="drive-touch" aria-label="Touch controls">
+        <div
+          class="drive-stick drive-stick--left"
+          role="group"
+          aria-label="Left stick: steer and pedals"
+          (pointerdown)="onStickDown('left', $event)"
+          (pointermove)="onStickMove('left', $event)"
+          (pointerup)="onStickUp('left', $event)"
+          (pointercancel)="onStickUp('left', $event)"
           (contextmenu)="$event.preventDefault()"
-        >◀</button>
+        >
+          <span class="drive-stick__ring" aria-hidden="true"></span>
+          <span
+            class="drive-stick__knob"
+            aria-hidden="true"
+            [style.transform]="'translate(' + leftStick().x + 'px,' + leftStick().y + 'px)'"
+          ></span>
+          <span class="drive-stick__label" aria-hidden="true">Drive</span>
+        </div>
         <button
           type="button"
-          class="drive-pad drive-pad--up"
-          aria-label="Accelerate"
-          [class.drive-pad--on]="throttle()"
-          (pointerdown)="hold('throttle', true)"
-          (pointerup)="hold('throttle', false)"
-          (pointerleave)="hold('throttle', false)"
-          (pointercancel)="hold('throttle', false)"
-          (contextmenu)="$event.preventDefault()"
-        >▲</button>
-        <button
-          type="button"
-          class="drive-pad drive-pad--down"
-          aria-label="Brake and reverse"
-          title="Brakes, then backs the car up once it has stopped"
-          [class.drive-pad--on]="brake()"
-          (pointerdown)="hold('brake', true)"
-          (pointerup)="hold('brake', false)"
-          (pointerleave)="hold('brake', false)"
-          (pointercancel)="hold('brake', false)"
-          (contextmenu)="$event.preventDefault()"
-        >▼</button>
-        <button
-          type="button"
-          class="drive-pad drive-pad--right"
-          aria-label="Steer right"
-          [class.drive-pad--on]="right()"
-          (pointerdown)="hold('right', true)"
-          (pointerup)="hold('right', false)"
-          (pointerleave)="hold('right', false)"
-          (pointercancel)="hold('right', false)"
-          (contextmenu)="$event.preventDefault()"
-        >▶</button>
-        <button
-          type="button"
-          class="drive-pad drive-pad--fire"
+          class="drive-touch__fire"
           aria-label="Fire"
+          [class.drive-touch__fire--on]="fire()"
           [title]="
             multiplayer.online()
-              ? 'Fire a paintball (Space fires too)'
+              ? 'Fire a paintball'
               : 'Join the free-for-all first — paintballs are the room’s'
           "
-          [class.drive-pad--on]="fire()"
           (pointerdown)="pressFire()"
           (pointerup)="fire.set(false)"
           (pointerleave)="fire.set(false)"
           (pointercancel)="fire.set(false)"
           (contextmenu)="$event.preventDefault()"
-        >●</button>
+        >Fire</button>
+        <div
+          class="drive-stick drive-stick--right"
+          role="group"
+          aria-label="Right stick: look around"
+          (pointerdown)="onStickDown('right', $event)"
+          (pointermove)="onStickMove('right', $event)"
+          (pointerup)="onStickUp('right', $event)"
+          (pointercancel)="onStickUp('right', $event)"
+          (contextmenu)="$event.preventDefault()"
+        >
+          <span class="drive-stick__ring" aria-hidden="true"></span>
+          <span
+            class="drive-stick__knob"
+            aria-hidden="true"
+            [style.transform]="'translate(' + rightStick().x + 'px,' + rightStick().y + 'px)'"
+          ></span>
+          <span class="drive-stick__label" aria-hidden="true">Look</span>
+        </div>
       </div>
 
-      <!-- The view height: the arrows, a pad's D-pad, or these two. The car is
-           the road; only the camera can rise over it. -->
-      <div class="drive-lift" aria-label="View height">
-        <button
-          type="button"
-          class="drive-btn drive-lift__up"
-          aria-label="Higher"
-          title="Lift the view over the street"
-          [class.drive-btn--go]="up()"
-          (pointerdown)="hold('up', true)"
-          (pointerup)="hold('up', false)"
-          (pointerleave)="hold('up', false)"
-          (pointercancel)="hold('up', false)"
-          (contextmenu)="$event.preventDefault()"
-        >⬆ Higher</button>
-        <button
-          type="button"
-          class="drive-btn drive-lift__down"
-          aria-label="Lower"
-          title="Bring the view back down to the road"
-          [class.drive-btn--go]="down()"
-          (pointerdown)="hold('down', true)"
-          (pointerup)="hold('down', false)"
-          (pointerleave)="hold('down', false)"
-          (pointercancel)="hold('down', false)"
-          (contextmenu)="$event.preventDefault()"
-        >⬇ Lower</button>
-      </div>
+      @if (controlsOpen()) {
+        <!--
+          Keyboard and controller are separate tabs on purpose: they are two
+          devices, and rebinding one must not silently move the other.
+        -->
+        <div
+          class="drive-sheet drive-controls"
+          id="drive-controls-sheet"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="drive-controls-heading"
+        >
+          <div class="drive-sheet__panel">
+            <div class="drive-sheet__head">
+              <h2 id="drive-controls-heading">Controls</h2>
+              <button
+                type="button"
+                class="drive-btn drive-btn--quiet"
+                id="drive-controls-close"
+                (click)="closeControls()"
+                title="Back to the street (Escape)"
+              >✕ Close</button>
+            </div>
+            <div class="drive-controls__tabs" role="tablist" aria-label="Device">
+              <button
+                type="button"
+                role="tab"
+                id="drive-controls-tab-keys"
+                class="drive-chip"
+                [attr.aria-selected]="controlsTab() === 'keys'"
+                (click)="setControlsTab('keys')"
+              >⌨ Keyboard</button>
+              <button
+                type="button"
+                role="tab"
+                id="drive-controls-tab-pad"
+                class="drive-chip"
+                [attr.aria-selected]="controlsTab() === 'pad'"
+                (click)="setControlsTab('pad')"
+              >🎮 Controller</button>
+            </div>
+
+            @if (controlsTab() === 'keys') {
+              <p class="drive-hint">
+                Click a binding, then press the key you want. Escape cancels —
+                and no key is bound to two actions, so the one that had it is
+                swapped rather than silenced.
+              </p>
+              <ul class="drive-controls__list" id="drive-controls-keys">
+                @for (row of controlActions; track row.action) {
+                  <li>
+                    <span class="drive-controls__what">
+                      <strong>{{ row.label }}</strong>
+                      <small>{{ row.hint }}</small>
+                    </span>
+                    <button
+                      type="button"
+                      class="drive-bind"
+                      [id]="'drive-bind-' + row.action"
+                      [class.drive-bind--waiting]="isRemapping('keys', row.action)"
+                      [attr.aria-label]="'Change ' + row.label"
+                      (click)="beginRemap('keys', row.action)"
+                    >{{ isRemapping('keys', row.action) ? 'Press a key…' : controlLabel(row.action) }}</button>
+                  </li>
+                }
+              </ul>
+            } @else {
+              <p class="drive-hint">
+                Press a binding, then a button on the pad. The sticks and the
+                analog triggers stay where they are: left stick steers and
+                pedals, right stick looks, RT accelerates and LT brakes.
+              </p>
+              <ul class="drive-controls__list" id="drive-controls-pad">
+                @for (row of padActions; track row.action) {
+                  <li>
+                    <span class="drive-controls__what">
+                      <strong>{{ row.label }}</strong>
+                      <small>{{ row.hint }}</small>
+                    </span>
+                    <button
+                      type="button"
+                      class="drive-bind"
+                      [id]="'drive-bind-pad-' + row.action"
+                      [class.drive-bind--waiting]="isRemapping('pad', row.action)"
+                      [attr.aria-label]="'Change controller ' + row.label"
+                      (click)="beginRemap('pad', row.action)"
+                    >{{ isRemapping('pad', row.action) ? 'Press a button…' : padLabel(row.action) }}</button>
+                  </li>
+                }
+              </ul>
+              @if (controllerName(); as controller) {
+                <p class="drive-hint">🎮 {{ controller }} connected</p>
+              } @else {
+                <p class="drive-hint">No controller is connected yet.</p>
+              }
+            }
+
+            <div class="drive-controls__foot">
+              <button type="button" class="drive-btn drive-btn--quiet" id="drive-controls-reset" (click)="resetControls()">
+                ↻ Reset {{ controlsTab() === 'pad' ? 'controller' : 'keyboard' }} to defaults
+              </button>
+            </div>
+          </div>
+        </div>
+      }
 
       @if (sequence().length > 1 && overtureOpen()) {
         <!-- The same panel, over the street. A dialog because a drive is
@@ -1098,11 +1444,11 @@
 
       <p class="drive-hint">
         W/S accelerate and brake, A/D or the left and right arrows steer, and the
-        up and down arrows lift the view over the street and set it back down
-        (the Higher and Lower buttons do the same) — the car stays on the road,
-        the camera is what climbs. A gamepad's triggers are analog: a trigger
-        pulled halfway accelerates halfway. In multiplayer,
-        Space or the gamepad X button fires a paintball from the roof marker:
+        up and down arrows lift the camera over the street and set it back down —
+        the car stays on the road, the camera is what climbs. A gamepad's
+        triggers are analog: a trigger pulled halfway accelerates halfway. In
+        multiplayer, Space or the pad's A button fires a paintball from the roof
+        marker:
         a hit on another player's car is a point, three hits wreck it, and the
         paint stays on the car it hit for a moment (a miss costs nothing). The
         street camera rides at a
@@ -1138,8 +1484,9 @@
         speed, the heading on a sliding compass tape and the view height, so
         which way the car points is readable without the corner panel, and the
         drive stays in that camera — there is no second one to switch to. The
-        D-pad up and down move the view height, and A and B are the
-        full-accelerate and full-brake pair. In a room, press V or 🎙 Voice to
+        A fires, B hops the car, Y changes the turret and the D-pad raises and
+        lowers the view — and every one of those can be moved in ⚙ Controls.
+        In a room, press V or 🎙 Voice to
         ask about paint, points, who is near or what hit you: the words are
         heard on this device (the first press downloads a small model, once)
         and the answer is spoken locally. 👂 Wake listens for “Hey Dorey”.

@@ -5,7 +5,8 @@
   "description": "The drive page alone, for public hosting",
   "scripts": {
     "build": "ng build",
-    "start": "ng serve --port 4300"
+    "start": "ng serve --port 4300",
+    "test": "node --test test"
   },
   "dependencies": {
     "@angular/common": "^21.2.23",

@@ -16,6 +16,17 @@ import type { FeatureCollection, Point, Polygon } from 'geojson';
 
 import type { StreetImage } from '../../models/mapillary.model';
 import { BattleVoiceService } from '../../services/battle-voice.service';
+import { ControlsService } from '../../services/controls.service';
+import {
+  CONTROL_ACTIONS,
+  PAD_ACTIONS,
+  type ControlAction,
+  type PadAction,
+  keyControlsLine,
+  keyLabel,
+  padButtonName,
+  padControlsLine,
+} from '../../services/controls.util';
 import { DRIVE_BACKEND, provideDriveBackend } from '../../services/drive-backend';
 import type { DriveBackend } from '../../services/drive-backend';
 import { DriveRecorder, MAX_RECORDING_MS, recordingClock } from '../../services/drive-recording';
@@ -43,17 +54,21 @@ import type { OvertureStreet } from '../../services/overture-map.util';
 import {
   ALTITUDE,
   DRIVE,
+  JUMP,
   PRESETS,
   altitudeLine,
+  clamp,
   cumulativeMetres,
   engineTone,
   flightAltitudeLine,
   haversineMetres,
+  hopLine,
   integrateAltitude,
   placeText,
   reasonText,
   slipLine,
   speedLine,
+  stepHop,
   stepVehicle,
 } from '../../services/drive.util';
 import type { DrivePad, DrivePlace } from '../../services/drive.util';
@@ -63,7 +78,6 @@ import {
   CITY_HOOD,
   FACADE_PATTERN_B_ID,
   FACADE_PATTERN_ID,
-  FACADE_TONES,
   FACADE_VARIETY_LAYER_ID,
   flightCameraView,
   FREE_ROAM,
@@ -95,6 +109,7 @@ import {
   roadKindOf,
   roadSurfaceColorExpression,
   GROUND_TEXTURE,
+  SHORE,
   WATER_PATTERN_MS,
   grassFieldImage,
   grassTuftImage,
@@ -104,6 +119,11 @@ import {
   sunFromLook,
   tintGroundImage,
   waterPatternImage,
+  shoreBreakerOpacity,
+  shoreBreakerWidth,
+  shoreFoamOpacity,
+  shoreLineLayers,
+  shoreWashOpacity,
   sidewalkCollection,
   treeCanopyCollection,
   STREET_SIGN_IMAGE_ID,
@@ -137,6 +157,7 @@ import {
   patrolPosts,
   patrolStep,
   policeAlert,
+  SOLO_SCORE_STEP_M,
   speedLimitMph,
   overheadLegend,
   parseDriveCorner,
@@ -217,6 +238,11 @@ import {
   weatherSky,
   weatherUrl,
 } from '../../services/city-drive.util';
+import {
+  backOutOfFootprint,
+  shuffleNose,
+  tuckTowardWall,
+} from '../../services/collision-escape';
 import type {
   BusShelter,
   DriveCorner,
@@ -289,14 +315,18 @@ import {
 import {
   type BossKind,
   bossBodyMatrix,
+  bossFootfallMatrix,
+  bossFootfallMesh,
   bossKindOf,
   bossLimbMatrix,
+  bossLegMatrix,
+  bossLegMesh,
   bossLimbMesh,
   bossMark,
   bossMesh,
-  bossSwingDegrees,
   isBossId,
 } from './boss-model';
+import { bossFootfall } from './boss-stride';
 import { PropPhysics } from './prop-physics';
 import {
   VEHICLE_FRAGMENT_SHADER,
@@ -310,7 +340,11 @@ import {
   policeColor,
   policeLightColor,
   policeLightMesh,
+  policeMesh,
   simpleVehicleMesh,
+  monsterTruckMesh,
+  MONSTER_TRUCK_LENGTH_M,
+  trafficBodyAt,
   trafficColor,
   carTier,
   vehicleColor,
@@ -324,29 +358,44 @@ import {
   hydrantModelMatrix,
   hydrantsFor,
 } from './scenery-model';
+import {
+  USS_ARIZONA_BERTH,
+  USS_ARIZONA_PLAQUE_KM,
+  USS_ARIZONA_REACH_KM,
+  shipInReach,
+} from './battleship';
+import { ussArizonaMesh, ussArizonaModelMatrix } from './battleship-model';
 
 /**
- * Which signal a key holds down.
+ * Walking a rebind: which device and action the next press belongs to.
  *
- * UP AND DOWN ARE THE VIEW HEIGHT, not the pedals: the arrows are the pair a
- * television remote and a gamepad both have, and lifting the camera over the
- * street is what they do here. The car drives on W/S (the keys a driving game
- * has always used), so a keyboard keeps both pairs.
+ * A keyboard press and a pad button arrive on different clocks, so the pending
+ * rebind is kept here rather than on the settings dialog: the page's own key
+ * handler and gamepad poll are what see the press.
  */
-const KEY_CONTROL: Record<string, DrivePad> = {
-  ArrowUp: 'up',
-  ArrowDown: 'down',
-  w: 'throttle',
-  W: 'throttle',
-  s: 'brake',
-  S: 'brake',
-  ArrowLeft: 'left',
-  a: 'left',
-  A: 'left',
-  ArrowRight: 'right',
-  d: 'right',
-  D: 'right',
-};
+interface RemapTarget {
+  device: 'keys' | 'pad';
+  action: ControlAction | PadAction;
+}
+
+/** The turret's radar reach, in metres: `multiplayer::AUTO_RANGE_M`. */
+const TURRET_RADAR_M = 140;
+/** How far a ball reaches, in metres: `multiplayer::SHOT_RANGE_M`. */
+const TURRET_REACH_M = 38;
+
+/** Flat metres between two points, in the room's own local frame. */
+function radarMetres(aLat: number, aLon: number, bLat: number, bLon: number): number {
+  const north = (bLat - aLat) * 111_320;
+  const east = (bLon - aLon) * 111_320 * Math.cos((aLat * Math.PI) / 180);
+  return Math.hypot(north, east);
+}
+
+/** The bearing from one point to another, degrees clockwise from north. */
+function radarBearing(aLat: number, aLon: number, bLat: number, bLon: number): number {
+  const north = (bLat - aLat) * 111_320;
+  const east = (bLon - aLon) * 111_320 * Math.cos((aLat * Math.PI) / 180);
+  return ((Math.atan2(east, north) * 180) / Math.PI + 360) % 360;
+}
 
 const CITY_ROUTE_SOURCE = 'city-route';
 const CITY_ROUTE_LAYER = 'city-route-line';
@@ -382,7 +431,7 @@ const PAINT_DECAL_MAX = 120;
  * (0.4 s of flight), which is what makes a 0.35 s shot followable by eye. It was
  * five, and five dots the size of a speck still read as one speck.
  */
-const SHOT_PATH_POINTS = 8;
+const SHOT_PATH_POINTS = 10;
 /**
  * How long one ground-height sample is reused, in milliseconds.
  *
@@ -468,6 +517,7 @@ const TRIGGER_DEAD_ZONE = 0.02;
  * merely brushed.
  */
 const SLIDE_TURNS = [18, -18, 36, -36, 54, -54] as const;
+
 
 /**
  * The car's own outline, as tested against building footprints and traffic.
@@ -589,6 +639,15 @@ function storedImageryOn(): boolean {
 
 /** One traffic car, placed on the road by the custom layer. */
 /** One cruiser on this street: where it is, and what it is doing. */
+interface SoloPoliceShot {
+  id: number;
+  fromLat: number;
+  fromLon: number;
+  toLat: number;
+  toLon: number;
+  atMs: number;
+}
+
 interface PoliceUnit {
   /** Metres from the street's start, wrapped inside it. */
   metres: number;
@@ -631,11 +690,13 @@ interface MeshBuffers {
   count: number;
 }
 
-/** One monster's three meshes: its body, and a limb for each side. */
+/** One monster's meshes: a body, and a limb and a leg for each side. */
 interface BossModelBuffers {
   body: MeshBuffers;
   left: MeshBuffers;
   right: MeshBuffers;
+  legLeft: MeshBuffers;
+  legRight: MeshBuffers;
 }
 
 /**
@@ -678,6 +739,39 @@ interface Vehicle3dState {
   simpleColours: WebGLBuffer;
   simpleIndices: WebGLBuffer;
   simpleCount: number;
+  /**
+   * The street's second body: a monster truck, drawn at every fourth place in
+   * the traffic (see `trafficBodyAt`). Its own buffers because it is its own
+   * mesh — a body is one draw call, and swapping bodies mid-road is a rebind.
+   */
+  truckPositions: WebGLBuffer;
+  truckNormals: WebGLBuffer;
+  truckShade: WebGLBuffer | null;
+  truckColours: WebGLBuffer;
+  truckIndices: WebGLBuffer;
+  truckCount: number;
+  /**
+   * A cruiser: the saloon body in black-and-white, plus a push bar. Its own
+   * buffers because the livery is baked per vertex, not a tint over the paint.
+   * It has no AO buffer; the roof bar remains its own flashing mesh.
+   */
+  policePositions: WebGLBuffer;
+  policeNormals: WebGLBuffer;
+  policeColours: WebGLBuffer;
+  policeIndices: WebGLBuffer;
+  policeCount: number;
+  /**
+   * The ring of dust a planted foot throws up (see `bossFootfall`).
+   *
+   * One mesh drawn twice at most: the two feet land half a stride apart, so a
+   * moment with two puffs on screen is the moment between one landing and the
+   * next rather than a trail.
+   */
+  dustPositions: WebGLBuffer;
+  dustNormals: WebGLBuffer;
+  dustShade: WebGLBuffer | null;
+  dustIndices: WebGLBuffer;
+  dustCount: number;
   /** One box, drawn once per ball in flight and once per splat. */
   ballPositions: WebGLBuffer;
   ballNormals: WebGLBuffer;
@@ -691,6 +785,18 @@ interface Vehicle3dState {
   hydrantColours: WebGLBuffer | null;
   hydrantIndices: WebGLBuffer;
   hydrantCount: number;
+  /**
+   * The lake's landmark: the USS Arizona, moored mid-lake (see `battleship`).
+   *
+   * One body, drawn once when the camera is near her, and the only mesh on this
+   * layer that moves for nobody.
+   */
+  shipPositions: WebGLBuffer;
+  shipNormals: WebGLBuffer;
+  shipShade: WebGLBuffer | null;
+  shipColours: WebGLBuffer | null;
+  shipIndices: WebGLBuffer;
+  shipCount: number;
   aPos: number;
   aNormal: number;
   /** The car's palette attribute; -1 on a driver that optimised it away. */
@@ -965,6 +1071,8 @@ function storedSoundOn(): boolean {
 export class DriveComponent implements AfterViewInit, OnDestroy {
   private readonly backend: DriveBackend = inject(DRIVE_BACKEND);
   private readonly gamepadService = inject(GamepadService);
+  /** The player's own keyboard and controller maps, remembered on this box. */
+  private readonly controls = inject(ControlsService);
   readonly multiplayer = inject(MultiplayerService);
   /** The spoken battle assistant: questions, answers and hit callouts. */
   readonly battle = inject(BattleVoiceService);
@@ -998,6 +1106,25 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   readonly shell = this.backend.online;
   readonly presets = PRESETS;
 
+  /**
+   * The landing page's own choices: a city and a ride for SOLO, nothing shared.
+   *
+   * `soloFlying` is separate from `joinMode` because it is a local mode, not a
+   * room's: it decides the physics and the camera without a server, and it is
+   * cleared the moment a room is joined.
+   */
+  readonly soloCity = signal<DrivePlace>(PRESETS[0]);
+  readonly soloFlying = signal(false);
+  /** The controls sheet: keyboard and controller are two tabs, not one list. */
+  readonly controlsOpen = signal(false);
+  readonly controlsTab = signal<'keys' | 'pad'>('keys');
+  readonly remap = signal<RemapTarget | null>(null);
+  readonly controlActions = CONTROL_ACTIONS;
+  readonly padActions = PAD_ACTIONS;
+  /** The live maps, so a rebind redraws the rows without a reload. */
+  readonly controlKeys = this.controls.keys;
+  readonly controlPad = this.controls.pad;
+
   readonly latText = signal(PRESETS[0].lat.toFixed(4));
   readonly lonText = signal(PRESETS[0].lon.toFixed(4));
   private readonly lat = computed(() => this.coordinate(this.latText(), 85));
@@ -1013,9 +1140,25 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   readonly running = signal(false);
   readonly finished = signal(false);
   readonly speed = signal(0);
+  /**
+   * Whether the lake's landmark is near enough to name on the stage.
+   *
+   * Her plaque is a memorial, not a HUD: it appears when the camera is over the
+   * water she lies in and is gone by the time the road has left the lake.
+   */
+  readonly shipNearby = signal(false);
   readonly travelled = signal(0);
   /** The steering REQUEST: a key, a pad, or a stick's own travel. */
   readonly steering = signal(0);
+  /** The touch sticks: left drives, right looks, both spring back to centre. */
+  readonly touchSteer = signal(0);
+  readonly touchThrottle = signal(0);
+  readonly touchBrake = signal(0);
+  readonly touchLookX = signal(0);
+  readonly touchLookY = signal(0);
+  /** Knob offsets in px, for the on-screen sticks' own thumbs. */
+  readonly leftStick = signal({ x: 0, y: 0 });
+  readonly rightStick = signal({ x: 0, y: 0 });
   /**
    * The steering WHEEL, -1..1, as `stepVehicle` has wound it on.
    *
@@ -1041,10 +1184,28 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   readonly down = signal(false);
   /** Metres the camera stands above the road; 0 is street level. */
   readonly altitude = signal(0);
+  /** A solo car's hop: metres over the road, and the vertical speed behind it. */
+  readonly hopAltitude = signal(0);
+  private hopMps = 0;
+  /** `Air 4 m` while the car is over the road, or null. */
+  readonly hopText = computed(() =>
+    hopLine(Math.max(this.hopAltitude(), this.multiplayer.self()?.altitude ?? 0)),
+  );
+  /**
+   * The camera's height: the view's Up/Down plus the car's own hop — the solo
+   * one, or the room's, which is where the hits are decided.
+   */
+  readonly viewAltitude = computed(
+    () => this.altitude() + this.hopAltitude() + (this.roomFlying() ? 0 : this.flightAltitude()),
+  );
+  /** One press of the kicker, spent by the frame that sends it. */
+  readonly jump = signal(false);
   readonly altitudeText = computed(() => altitudeLine(this.altitude()));
   readonly cityReady = signal(false);
   readonly cityError = signal<string | null>(null);
   readonly collision = signal<'building' | 'traffic' | null>(null);
+  /** The last time the page itself called out a car ahead on the road. */
+  private lastTrafficWarningAt = 0;
   /**
    * Every extrusion the car is stopped by, by id.
    *
@@ -1085,13 +1246,41 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
    * from `rebuild`, and only the second one fixes the picture.
    */
   readonly facadeSwap = signal('');
-  /** The collision in words: a wall is scraped past, a car is hit. */
+  /**
+   * The collision in words: a wall is scraped past, a car is hit.
+   *
+   * A building says which way OUT as well, because nose-first at a wall is the
+   * one pose the car cannot steer out of: the wheel is priced by speed and every
+   * degree of turn about its own centre digs a front corner further in, so the
+   * way off the wall is reverse. A driver who only ever holds the throttle used
+   * to sit at `0 mph` with a chip that named the wall and nothing else.
+   */
+  /**
+   * What the player has to hold to back off a wall.
+   *
+   * A pad's left trigger IS the brake-and-reverse pedal here (`press(6)`), so a
+   * driver on a controller is not sent looking for an S key they cannot press.
+   * The key is only named when that is actually what is under their hands.
+   */
+  private readonly reverseControl = computed(() => (this.controllerName() ? 'LT' : 'S'));
   readonly collisionText = computed(() =>
     this.collision() === 'traffic'
       ? 'Collision — traffic'
       : this.collision() === 'building'
-        ? 'Collision — building'
+        ? `Collision — building · hold ${this.reverseControl()} to reverse`
         : null,
+  );
+  /**
+   * The controls line, in whichever hands are on the controls.
+   *
+   * The same sentence names keys or a pad's buttons. It follows the pad the page
+   * is already reading (`controllerName`), so a pad plugged in mid-drive swaps
+   * the line with the input, and pulling it out swaps it back.
+   */
+  readonly controlsText = computed(() =>
+    this.controllerName() !== null
+      ? padControlsLine(this.controlPad())
+      : keyControlsLine(this.controlKeys()),
   );
   /**
    * Engine and brake sound, synthesized in the page (see `EngineSound`).
@@ -1129,6 +1318,10 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   });
   private patrol: PoliceUnit[] = [];
   private policeMarkers = new Map<number, maplibregl.Marker>();
+  /** Rounds the solo patrol has fired that have not landed yet. */
+  private soloPoliceShots: SoloPoliceShot[] = [];
+  private soloShotId = 0;
+  private lastPoliceShotAt = 0;
   /** How long the car has been this far over the limit, and how long it has been calm. */
   private overLimitMs = 0;
   private calmMs = 0;
@@ -1164,6 +1357,72 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   readonly lookActive = signal(false);
   readonly lookYaw = signal(0);
   readonly lookPitch = signal<number>(CITY_HOOD.pitch);
+
+  /**
+   * What the roof turret is doing: manual (it follows the view), or its radar
+   * armed for the nearest car / the street's own foe.
+   *
+   * Armed by default in a room: the point of the turret is that a driver can
+   * watch the road instead of the barrel. `T`, the chip in the HUD and Y on a
+   * pad all cycle it; manual is the mode where the barrel points where the
+   * driver is looking (see `turretAim`).
+   */
+  readonly turretMode = signal<'manual' | 'near' | 'foe'>('near');
+  /** The chip's own wording. */
+  readonly turretLabel = computed(() =>
+    this.turretMode() === 'manual'
+      ? '🎯 Turret manual'
+      : this.turretMode() === 'foe'
+        ? '🎯 Turret: phoenix'
+        : '🎯 Turret: cars',
+  );
+  /** The windshield's word for the same mode, short enough for a cell. */
+  readonly turretModeLabel = computed(() =>
+    this.turretMode() === 'manual'
+      ? 'MANUAL'
+      : this.turretMode() === 'foe'
+        ? 'AUTO · PHOENIX'
+        : 'AUTO · CARS',
+  );
+  /**
+   * The turret's scope, in the car's own frame: x/y are percentages of the
+   * half-width, the car at the centre and its nose up.
+   *
+   * A picture of the ROOM's contacts, not a second radar: `lock` is the id the
+   * room's own scan is holding (see `stepTurret`), and `near` says whether a
+   * 38 m ball can reach that far.
+   */
+  readonly radar = computed(() => {
+    const self = this.multiplayer.self();
+    if (!self || self.health <= 0) {
+      return { contacts: [], lock: null as string | null };
+    }
+    const contacts = this.multiplayer
+      .players()
+      .filter((player) => player.id !== self.id && player.health > 0)
+      .map((player) => {
+        const metres = radarMetres(self.lat, self.lon, player.lat, player.lon);
+        const relative =
+          ((radarBearing(self.lat, self.lon, player.lat, player.lon) - self.bearing + 540) % 360) -
+          180;
+        const radius = Math.min(metres / TURRET_RADAR_M, 1) * 46;
+        return {
+          id: player.id,
+          name: player.name,
+          metres: Math.round(metres),
+          /** The street's own foe is not a driver, and the scope says so. */
+          foe: isBossId(player.id),
+          hot: player.id === self.lock,
+          near: metres <= TURRET_REACH_M,
+          x: Math.sin((relative * Math.PI) / 180) * radius,
+          y: -Math.cos((relative * Math.PI) / 180) * radius,
+        };
+      })
+      .filter((contact) => contact.metres <= TURRET_RADAR_M)
+      .sort((left, right) => left.metres - right.metres)
+      .slice(0, 10);
+    return { contacts, lock: self.lock ?? null };
+  });
 
   /**
    * The room's top speed, and the page's own ceiling.
@@ -1207,6 +1466,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     }
     const bearing = Number(city.bearing);
     const degrees = Number.isFinite(bearing) ? ((bearing % 360) + 360) % 360 : 0;
+    const self = this.multiplayer.self();
     return {
       speed: city.speed,
       // A room's ceiling, beside the live speed: the join tooltip says it once,
@@ -1215,21 +1475,33 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       ceiling:
         this.multiplayer.status() === 'online'
           ? `top ${this.roomTopSpeedMph} mph`
-          : null,
+          : this.soloFlying()
+            ? `top ${this.flyTopSpeedMph} mph`
+            : null,
       heading: city.heading,
       bearing: degrees,
-      altitude: this.altitudeText(),
+      altitude: this.pilotActive() ? this.flightText() : this.altitudeText(),
       street: city.street,
       look: this.lookActive() ? lookLine(this.lookYaw(), this.lookPitch()) : null,
       // A compass TAPE, not a dial: the marks slide with the bearing (two
       // pixels a degree) while the degrees below them are the truth, so a turn
       // reads as motion without claiming a mark is an exact heading.
       tape: -degrees * 2,
+      // The turret is a ROOM's: a solo drive has a gun on the nose and no radar
+      // to draw, so the whole row is absent there. `turret` is what the room
+      // last reported, or the nose while the barrel has not left it.
+      turret: this.multiplayer.status() === 'online' ? Math.round(self?.turret ?? degrees) : null,
+      mode: this.turretMode(),
+      auto: this.turretMode() !== 'manual',
+      turretMode: this.turretModeLabel(),
+      lock: self?.lock ?? null,
+      contacts: this.radar().contacts,
+      /** The car's own hop, in the HUD's words, or null on the road. */
+      air: this.hopText(),
     };
   });
   /** The chips, and the hour this drive is at. */
   readonly times = TIME_OF_DAY;
-  readonly facadeTones = FACADE_TONES;
   readonly timeOfDay = signal<TimeOfDay>(storedTimeOfDay());
   readonly facadeTone = signal<FacadeTone>(storedFacadeTone());
   /** Following the box's clock and its weather, rather than a chosen hour. */
@@ -1381,7 +1653,6 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       high: alert.high_importance,
     })),
   );
-  readonly playerName = signal(localStorage.getItem('thedorey.multiplayer.name') ?? 'Driver');
   /** The mode the NEXT join uses, remembered across visits. */
   readonly joinMode = signal<MultiplayerMode>(readJoinMode());
   /**
@@ -1473,10 +1744,22 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   readonly roomFlying = computed(
     () => this.multiplayer.status() !== 'off' && this.multiplayer.selfMode() === 'fly',
   );
-  /** The aircraft's height, smoothed from the room's own poses. */
+  /**
+   * Whether the camera is an aircraft's: a room's flier, or a solo flight.
+   *
+   * Everything that changes how the world is FRAMED asks this, because a solo
+   * pilot has no room row to read and is still not a car on the road.
+   */
+  readonly pilotActive = computed(() => this.roomFlying() || this.soloFlying());
+  /** The aircraft's height, smoothed from the room's own poses or the solo climb. */
   readonly flightAltitude = signal(0);
+  /** A solo plane's nose, degrees: a climb raises it, a descent lowers it. */
+  private readonly soloPitch = signal(0);
   /** Nose attitude, degrees, straight from the room's own row for this player. */
   readonly flightPitch = computed(() => {
+    if (this.soloFlying()) {
+      return this.soloPitch();
+    }
     const pitch = this.multiplayer.self()?.pitch ?? 0;
     return Number.isFinite(pitch) ? pitch : 0;
   });
@@ -1488,6 +1771,10 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
    * for this plane and an answer at all for everyone else's.
    */
   readonly flightBank = computed(() => {
+    if (this.soloFlying()) {
+      // The same read the cockpit wheel gives: the nose rolls into a turn.
+      return this.steerLock() * 30;
+    }
     const roll = this.multiplayer.self()?.roll ?? 0;
     return Number.isFinite(roll) ? roll : 0;
   });
@@ -1504,7 +1791,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
    * can answer from the DOM, and a screenshot cannot.
    */
   readonly flightFrame = computed(() => {
-    if (!this.roomFlying()) {
+    if (!this.pilotActive()) {
       return '';
     }
     return `${this.flightPitch().toFixed(1)}/${Math.round(this.flightAltitude())}/${this.flightBank().toFixed(0)}`;
@@ -1567,6 +1854,14 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   private readonly cumulative = computed(() => cumulativeMetres(this.sequence()));
   readonly progress = computed(() =>
     `${(this.travelled() / DRIVE.metresPerMile).toFixed(2)} mi driven · free roaming`,
+  );
+  /** Solo has no room score: every 100 m is a point, and police hits take one. */
+  readonly soloPenalties = signal(0);
+  readonly soloScore = computed(() =>
+    Math.max(
+      0,
+      Math.floor(this.travelled() / SOLO_SCORE_STEP_M) - this.soloPenalties(),
+    ),
   );
   readonly speedText = computed(() => speedLine(this.speed()));
   readonly steeringDegrees = computed(() => this.steerLock() * 420);
@@ -1985,15 +2280,21 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       }
     }, ROOM_PREVIEW_MS);
     void this.loadTrafficEvents();
-    // A reload is a resume: open at the corner that really drove, so a player
-    // returning to the page is in the street instead of choosing the preset and
-    // waiting for a route this browser already holds. A first visit has no
-    // corner and keeps the setup form.
+    // The last corner is offered, not entered: the landing page is where a
+    // person picks a ride, and a returning driver still finds their street one
+    // press away in "More setup" instead of the page deciding for them.
     const last = this.readLastCorner();
     if (last) {
       this.latText.set(last.lat.toFixed(4));
       this.lonText.set(last.lon.toFixed(4));
-      void this.roamHere();
+      const closest =
+        PRESETS.reduce((best, place) =>
+          haversineMetres(last.lat, last.lon, place.lat, place.lon) <
+          haversineMetres(last.lat, last.lon, best.lat, best.lon)
+            ? place
+            : best,
+        PRESETS[0]);
+      this.soloCity.set(closest);
     }
   }
 
@@ -2021,6 +2322,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       clearInterval(this.roomPreviewTimer);
       this.roomPreviewTimer = null;
     }
+    this.stopRemapPad();
     if (this.paintHitTimer) {
       clearTimeout(this.paintHitTimer);
       this.paintHitTimer = null;
@@ -2050,8 +2352,95 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     this.multiplayer.leave();
   }
 
-  onPlayerName(event: Event): void {
-    this.playerName.set((event.target as HTMLInputElement).value.slice(0, 18));
+  /** A city chip on the solo card: the next solo ride starts here. */
+  chooseSoloCity(place: DrivePlace): void {
+    this.soloCity.set(place);
+  }
+
+  /**
+   * A solo ride in the chosen city: no room, no other players, no shared state.
+   *
+   * The mode is LOCAL (`soloFlying`), because a solo pilot has no room row to
+   * read a height from; the camera and the physics are this page's own.
+   */
+  async startSolo(mode: MultiplayerMode): Promise<void> {
+    if (!this.shell || this.roamBusy()) {
+      return;
+    }
+    const place = this.soloCity();
+    this.latText.set(place.lat.toFixed(4));
+    this.lonText.set(place.lon.toFixed(4));
+    this.soloFlying.set(mode === 'fly');
+    this.flightAltitude.set(mode === 'fly' ? 80 : 0);
+    this.soloPitch.set(0);
+    if (this.multiplayer.status() !== 'off') {
+      this.multiplayer.leave();
+      this.selfTrack.clear();
+    }
+    await this.roamHere();
+  }
+
+  /**
+   * The melee: the room's CURRENT map, in the chosen ride.
+   *
+   * An empty room has no street to hand over, and the rotation only moves when
+   * somebody brings one — so this brings the chosen city's street and joins it.
+   * A room that already has a street ignores the city entirely: the map in
+   * rotation is the map, and five minutes later the room rotates it.
+   */
+  async startMelee(mode: MultiplayerMode): Promise<void> {
+    if (!this.shell || this.roamBusy()) {
+      return;
+    }
+    this.soloFlying.set(false);
+    this.flightAltitude.set(0);
+    // Leave FIRST: `onJoinMode` refuses to change the mode while a room is
+    // connected, so choosing before leaving would join the old ride again.
+    if (this.multiplayer.status() !== 'off') {
+      this.multiplayer.leave();
+      this.selfTrack.clear();
+    }
+    this.onJoinMode(mode);
+    let preview = this.roomPreview();
+    if (!preview) {
+      preview = await this.multiplayer.roomPreview();
+      if (preview && this.alive) {
+        this.roomPreview.set(preview);
+      }
+    }
+    if ((preview?.route ?? 0) < 2 && this.sequence().length < 2) {
+      const place = this.soloCity();
+      this.latText.set(place.lat.toFixed(4));
+      this.lonText.set(place.lon.toFixed(4));
+      await this.roamHere();
+      if (this.sequence().length < 2) {
+        return;
+      }
+    }
+    await this.joinMultiplayer();
+  }
+
+  /**
+   * A guest call sign: no name field, no account, no identity.
+   *
+   * The number is per TAB and never leaves this browser as a fact about the
+   * person — it is the same anonymous label every player sees for everyone,
+   * which is all a scoreboard needs to tell one car from another.
+   */
+  private anonymousCallsign(mode: MultiplayerMode): string {
+    let seed = 0;
+    try {
+      const raw = sessionStorage.getItem('thedorey.guest');
+      seed = raw === null ? Number.NaN : Number(raw);
+      if (!Number.isFinite(seed)) {
+        seed = Math.floor(Math.random() * 100);
+        sessionStorage.setItem('thedorey.guest', String(seed));
+      }
+    } catch {
+      seed = Math.floor(Math.random() * 100);
+    }
+    const number = String(Math.abs(Math.trunc(seed)) % 100).padStart(2, '0');
+    return `${mode === 'fly' ? 'Pilot' : 'Driver'} ${number}`;
   }
 
   /** Choose the mode the next join uses. Only before joining: a room is one mode. */
@@ -2068,6 +2457,11 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   }
 
   async joinMultiplayer(): Promise<void> {
+    // A room owns the ride once it answers: a solo plane must hand the tick
+    // back to the room, or the local flight branch would keep returning early
+    // and the joined car would never move.
+    this.soloFlying.set(false);
+    this.flightAltitude.set(0);
     const route = this.sequence().map((point) => ({ lat: point.lat, lon: point.lon }));
     if (route.length < 2) {
       // A room that already has a street HANDS IT OVER in `hello`, so this page
@@ -2081,9 +2475,8 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       }
       this.roomPreview.set(preview);
     }
-    const name = this.playerName().trim() || 'Driver';
     const mode = this.joinMode();
-    localStorage.setItem('thedorey.multiplayer.name', name);
+    const name = this.anonymousCallsign(mode);
     try {
       localStorage.setItem(JOIN_MODE_KEY, mode);
     } catch {
@@ -2279,6 +2672,142 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     }
   }
 
+  /** The touch sticks' own pointers, so two thumbs can move at once. */
+  private readonly sticks = new Map<
+    'left' | 'right',
+    { pointer: number; cx: number; cy: number }
+  >();
+
+  /**
+   * One thumb on a virtual stick.
+   *
+   * The stick's CENTRE is the middle of its ring rather than the first touch:
+   * a thumb that lands a little off-centre still steers symmetrically, and the
+   * knob can be drawn where the finger really is.
+   */
+  onStickDown(side: 'left' | 'right', event: PointerEvent): void {
+    event.preventDefault();
+    const element = event.currentTarget as HTMLElement;
+    const rect = element.getBoundingClientRect();
+    element.setPointerCapture?.(event.pointerId);
+    this.sticks.set(side, {
+      pointer: event.pointerId,
+      cx: rect.left + rect.width / 2,
+      cy: rect.top + rect.height / 2,
+    });
+    this.applyStick(side, event.clientX, event.clientY);
+    this.kick();
+  }
+
+  onStickMove(side: 'left' | 'right', event: PointerEvent): void {
+    if (this.sticks.get(side)?.pointer !== event.pointerId) {
+      return;
+    }
+    event.preventDefault();
+    this.applyStick(side, event.clientX, event.clientY);
+  }
+
+  onStickUp(side: 'left' | 'right', event: PointerEvent): void {
+    if (this.sticks.get(side)?.pointer !== event.pointerId) {
+      return;
+    }
+    this.sticks.delete(side);
+    this.zeroStick(side);
+    this.paintCity(true);
+  }
+
+  private applyStick(side: 'left' | 'right', clientX: number, clientY: number): void {
+    const base = this.sticks.get(side);
+    if (!base) {
+      return;
+    }
+    // 48 px of travel is full deflection: a phone thumb rolls about that far
+    // without leaving the ring, and a bigger radius reads as a dead zone.
+    const dx = clamp((clientX - base.cx) / 48, -1, 1);
+    const dy = clamp((clientY - base.cy) / 48, -1, 1);
+    if (side === 'left') {
+      this.touchSteer.set(dx);
+      // Up is accelerator, down is brake-then-reverse, exactly the left stick
+      // and W/S the pad and keyboard already use.
+      this.touchThrottle.set(Math.max(0, -dy));
+      this.touchBrake.set(Math.max(0, dy));
+      this.leftStick.set({ x: Math.round(dx * 30), y: Math.round(dy * 30) });
+    } else {
+      this.touchLookX.set(dx);
+      this.touchLookY.set(dy);
+      this.rightStick.set({ x: Math.round(dx * 30), y: Math.round(dy * 30) });
+    }
+  }
+
+  private zeroStick(side: 'left' | 'right'): void {
+    if (side === 'left') {
+      this.touchSteer.set(0);
+      this.touchThrottle.set(0);
+      this.touchBrake.set(0);
+      this.leftStick.set({ x: 0, y: 0 });
+    } else {
+      this.touchLookX.set(0);
+      this.touchLookY.set(0);
+      this.rightStick.set({ x: 0, y: 0 });
+    }
+  }
+
+  /**
+   * One frame of a SOLO aircraft.
+   *
+   * There is no server here: the same arcade step that winds the car's wheel
+   * flies the plane, at the room's own flying ceiling, and the climb is the
+   * view-height pair (Up/Down, or the left stick's up/down on a pad). The plane
+   * ignores buildings and traffic on purpose — it is above them, and a flight
+   * that stopped at a bollard would be a car with a taller camera.
+   */
+  private stepSoloFlight(
+    dt: number,
+    throttle: number,
+    brake: number,
+    rise: number,
+    lower: number,
+    steering: number,
+  ): void {
+    const frame = stepVehicle(
+      {
+        speedMph: Math.max(0, this.speed()),
+        bearing: this.driveBearing(),
+        steer: this.steerLock(),
+      },
+      { throttle, brake, steering },
+      dt,
+      this.flyTopSpeedMph,
+      1,
+    );
+    this.steerLock.set(frame.steer);
+    this.slipDeg.set(0);
+    this.speed.set(Math.max(0, frame.speedMph));
+    this.driveBearing.set(frame.bearing);
+    const currentLat = this.driveLat();
+    const currentLon = this.driveLon();
+    if (currentLat === null || currentLon === null) {
+      this.resetVehiclePose();
+      return;
+    }
+    const stepM = Math.max(0, frame.speedMph) * DRIVE.mphToMetresPerSec * dt;
+    const moved = offsetPoint(currentLat, currentLon, stepM, frame.moveBearing);
+    this.driveLat.set(moved.lat);
+    this.driveLon.set(moved.lon);
+    this.travelled.set(this.travelled() + stepM);
+    const climb = clamp(rise - lower, -1, 1);
+    this.flightAltitude.set(
+      clamp(this.flightAltitude() + climb * 24 * dt, 25, 300),
+    );
+    // The nose follows the stick rather than snapping: a climb is a pitch, and
+    // the camera's own tilt reads from this one number.
+    const targetPitch = climb * 18;
+    this.soloPitch.set(
+      this.soloPitch() + (targetPitch - this.soloPitch()) * Math.min(1, dt * 4),
+    );
+    this.collision.set(null);
+  }
+
   /**
    * Whether the next step lands on a car the model layer is really drawing.
    *
@@ -2356,6 +2885,9 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     this.finished.set(false);
     this.sequence.set([]);
     this.steering.set(0);
+    this.soloFlying.set(false);
+    this.flightAltitude.set(0);
+    this.soloPitch.set(0);
     this.driveLat.set(null);
     this.driveLon.set(null);
     this.travelled.set(0);
@@ -2390,9 +2922,17 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       return;
     }
     this.travelled.set(0);
+    this.soloPenalties.set(0);
+    this.soloPoliceShots = [];
+    this.lastPoliceShotAt = 0;
     this.resetVehiclePose();
     this.steering.set(0);
     this.speed.set(0);
+    if (this.soloFlying()) {
+      // A solo plane starts over the street, with room under it to descend.
+      this.flightAltitude.set(80);
+      this.soloPitch.set(0);
+    }
     this.finished.set(false);
     this.running.set(true);
     this.gamepadService.setNavigationSuppressed(true);
@@ -2408,9 +2948,16 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     this.sequence.set(rows);
     this.adoptStreetOverture(rows);
     this.travelled.set(0);
+    this.soloPenalties.set(0);
+    this.soloPoliceShots = [];
+    this.lastPoliceShotAt = 0;
     this.resetVehiclePose();
     this.steering.set(0);
     this.speed.set(0);
+    if (this.soloFlying()) {
+      this.flightAltitude.set(80);
+      this.soloPitch.set(0);
+    }
     this.finished.set(false);
     this.running.set(true);
     // Starting a street is the press the audio context needs; the room's own
@@ -2500,6 +3047,28 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   }
 
   private readonly onKeyDown = (event: KeyboardEvent): void => {
+    // A rebind is the next press, whatever it is: capture it before any other
+    // meaning, or "bind Fire to J" would also jump the car.
+    const rebind = this.remap();
+    if (rebind?.device === 'keys') {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key !== 'Escape') {
+        this.controls.bindKey(rebind.action as ControlAction, event.key);
+      }
+      this.cancelRemap();
+      return;
+    }
+    // The settings sheet is modal: Escape closes it, and a key typed into it is
+    // not a control press for the street behind.
+    if (this.controlsOpen()) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        this.closeControls();
+      }
+      return;
+    }
     // The Overture dialog is a field a person types an address into, so no key
     // is claimed while it is open — Escape is the one thing it answers.
     if (this.overtureOpen()) {
@@ -2513,26 +3082,9 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     if (!this.running()) {
       return;
     }
-    // A free look answers Q/E and R/F as well as a drag, because a TV has a
-    // remote and no mouse. The arrow keys stay the car's. R raises the view
-    // toward the horizon and F drops it to the road, because MapLibre's tilt is
-    // measured from straight down — the first cut had these the right way round
-    // in the comment and the wrong way round in the code.
-    if (this.lookActive()) {
-      const key = event.key.toLowerCase();
-      const turn = key === 'q' ? -LOOK.keyYaw : key === 'e' ? LOOK.keyYaw : 0;
-      const tilt = key === 'r' ? LOOK.keyPitch : key === 'f' ? -LOOK.keyPitch : 0;
-      if (turn || tilt) {
-        event.preventDefault();
-        event.stopPropagation();
-        this.nudgeLook(turn, tilt);
-        return;
-      }
-    }
-    if (event.code === 'Space') {
-      event.preventDefault();
-      event.stopPropagation();
-      this.fire.set(true);
+    // A browser's own shortcuts stay the browser's: Ctrl/Cmd/Alt + a bound
+    // letter is a tab, a reload or an action, not a pedal.
+    if (event.ctrlKey || event.metaKey || event.altKey) {
       return;
     }
     // V asks the battle assistant, but only in a room: outside one there is no
@@ -2543,19 +3095,55 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       void this.battle.ask();
       return;
     }
-    const pad = KEY_CONTROL[event.key];
-    if (!pad) {
+    const action = this.controls.keyFor(event);
+    if (!action) {
+      return;
+    }
+    if (action === 'lookLeft' || action === 'lookRight' || action === 'lookUp' || action === 'lookDown') {
+      // Looking is the free-look MODE's, as it has always been for Q/E R/F: a
+      // glance mapped to a driving key must not turn the camera by accident.
+      if (!this.lookActive()) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      this.nudgeLook(
+        action === 'lookLeft' ? -LOOK.keyYaw : action === 'lookRight' ? LOOK.keyYaw : 0,
+        action === 'lookUp' ? LOOK.keyPitch : action === 'lookDown' ? -LOOK.keyPitch : 0,
+      );
+      return;
+    }
+    if (action === 'fire') {
+      event.preventDefault();
+      event.stopPropagation();
+      this.fire.set(true);
+      return;
+    }
+    if (action === 'jump') {
+      event.preventDefault();
+      event.stopPropagation();
+      this.jump.set(true);
+      return;
+    }
+    if (action === 'turret') {
+      event.preventDefault();
+      event.stopPropagation();
+      this.cycleTurretMode();
       return;
     }
     // Claimed before the shell's own document handler, which is what stops the
     // D-pad walking the page while the car is moving.
     event.preventDefault();
     event.stopPropagation();
-    this.hold(pad, true);
+    this.hold(this.padFor(action), true);
   };
 
   private readonly onKeyUp = (event: KeyboardEvent): void => {
-    if (event.code === 'Space') {
+    const action = this.controls.keyFor(event);
+    if (!action) {
+      return;
+    }
+    if (action === 'fire') {
       this.fire.set(false);
       if (this.running()) {
         event.preventDefault();
@@ -2563,16 +3151,151 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       }
       return;
     }
-    const pad = KEY_CONTROL[event.key];
-    if (!pad) {
+    if (action === 'jump' || action === 'turret') {
       return;
     }
-    this.hold(pad, false);
-    if (this.running() && event.key.startsWith('Arrow')) {
+    if (action === 'lookLeft' || action === 'lookRight' || action === 'lookUp' || action === 'lookDown') {
+      return;
+    }
+    this.hold(this.padFor(action), false);
+    if (this.running()) {
       event.preventDefault();
       event.stopPropagation();
     }
   };
+
+  /** The hold signal a keyboard action drives; look/fire never reach this. */
+  private padFor(action: ControlAction): DrivePad {
+    switch (action) {
+      case 'throttle':
+        return 'throttle';
+      case 'brake':
+        return 'brake';
+      case 'left':
+        return 'left';
+      case 'right':
+        return 'right';
+      case 'viewUp':
+        return 'up';
+      default:
+        return 'down';
+    }
+  }
+
+  /** Label for the button that leaves a drive and returns to the landing. */
+  readonly menuLabel = '← Menu';
+
+  openControls(tab: 'keys' | 'pad' = 'keys'): void {
+    this.controlsTab.set(tab);
+    this.controlsOpen.set(true);
+    this.cancelRemap();
+  }
+
+  closeControls(): void {
+    this.cancelRemap();
+    this.controlsOpen.set(false);
+  }
+
+  setControlsTab(tab: 'keys' | 'pad'): void {
+    this.controlsTab.set(tab);
+    this.cancelRemap();
+  }
+
+  /** The next key press (or pad button) becomes this action's binding. */
+  beginRemap(device: 'keys' | 'pad', action: ControlAction | PadAction): void {
+    // Only one listener may be live: a pad poll left running under a keyboard
+    // row would bind the next controller press to an action nobody chose.
+    this.stopRemapPad();
+    this.remap.set({ device, action });
+    if (device === 'pad') {
+      this.pollRemapPad();
+    }
+  }
+
+  cancelRemap(): void {
+    this.remap.set(null);
+    this.stopRemapPad();
+  }
+
+  resetControls(): void {
+    if (this.controlsTab() === 'pad') {
+      this.controls.resetPad();
+    } else {
+      this.controls.resetKeys();
+    }
+    this.cancelRemap();
+  }
+
+  /** `A`, `D-pad ↑` or `—` for a bound key or button, for the settings rows. */
+  controlLabel(action: ControlAction): string {
+    return keyLabel(this.controlKeys()[action]);
+  }
+
+  padLabel(action: PadAction): string {
+    return padButtonName(this.controlPad()[action]);
+  }
+
+  /** Whether this row is the one waiting for a press. */
+  isRemapping(device: 'keys' | 'pad', action: ControlAction | PadAction): boolean {
+    const target = this.remap();
+    return target?.device === device && target.action === action;
+  }
+
+  private remapPadTimer: ReturnType<typeof setInterval> | null = null;
+  private remapPadArmedAt = 0;
+
+  /**
+   * Listen for the next pad button, outside the driving loop.
+   *
+   * The settings sheet can be open on the landing page, where no tick runs, so
+   * this is its own small poll. The first quarter second is ignored: the button
+   * that OPENED the row is usually still under the thumb.
+   */
+  private pollRemapPad(): void {
+    this.stopRemapPad();
+    this.remapPadArmedAt = performance.now() + 250;
+    this.remapPadTimer = setInterval(() => {
+      const target = this.remap();
+      if (!target || target.device !== 'pad' || performance.now() < this.remapPadArmedAt) {
+        return;
+      }
+      const pad = this.gamepadService.connectedGamepad();
+      if (!pad) {
+        return;
+      }
+      const index = pad.buttons.findIndex((button) => button.pressed);
+      if (index < 0) {
+        return;
+      }
+      this.controls.bindPad(target.action as PadAction, index);
+      this.cancelRemap();
+    }, 60);
+  }
+
+  private stopRemapPad(): void {
+    if (this.remapPadTimer) {
+      clearInterval(this.remapPadTimer);
+      this.remapPadTimer = null;
+    }
+  }
+
+  /**
+   * Name the ship when the camera is over her water.
+   *
+   * The camera's centre, not the car's position: the view can be looking at the
+   * lake from a street beside it, which is exactly when a plaque is useful. A
+   * page with no map is not near her, and says nothing.
+   */
+  private updateShipPlaque(): void {
+    const centre = this.cityMap?.getCenter() ?? null;
+    this.shipNearby.set(
+      shipInReach(
+        centre ? { lat: centre.lat, lon: centre.lng } : null,
+        USS_ARIZONA_BERTH,
+        USS_ARIZONA_PLAQUE_KM,
+      ),
+    );
+  }
 
   private kick(): void {
     if (!this.alive || this.raf || !this.running()) {
@@ -2587,13 +3310,36 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     if (!this.alive || !this.running()) {
       return;
     }
+    // The settings sheet is modal: a pad in a lap is not driving the car behind
+    // it while somebody is choosing which button fires.
+    if (this.controlsOpen()) {
+      this.last = now;
+      this.raf = requestAnimationFrame(this.tick);
+      return;
+    }
     const dt = Math.min(Math.max((now - this.last) / 1000, 0), DRIVE.maxFrameSec);
     this.last = now;
+    this.updateShipPlaque();
     const input = this.readGamepad(dt);
+    // A face button is a PRESS: Y cycles the turret's mode on the rising edge,
+    // so holding it down does not race through every mode in a frame.
+    if (input.turret && !this.turretHeld) {
+      this.cycleTurretMode();
+    }
+    this.turretHeld = input.turret;
+    // The kicker is a PRESS too: a key, the chip or B on a pad fires once, and
+    // the press is spent in the frame that sends it.
+    if (input.jump && !this.padJumpHeld) {
+      this.jump.set(true);
+    }
+    this.padJumpHeld = input.jump;
+    const jumping = this.jump();
+    this.jump.set(false);
     // The patrol is the page's own: a room's positions come from its server, so
     // a cruiser chasing a client-side car there would be a second opinion.
-    if (!this.multiplayer.online()) {
+    if (!this.multiplayer.online() && !this.pilotActive()) {
       this.updatePolice(dt, now);
+      this.updateSoloPoliceShots(now);
     }
     // The right stick looks whether or not the chip was pressed: a pad in the
     // hand is a second mouse, and "free look" that needs a button first is a
@@ -2609,17 +3355,43 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     // A key or an on-screen pad is all-or-nothing; a trigger reports its travel.
     // The harder of the two wins, and the amount goes to `stepVehicle` (and so
     // to `integrateSpeed`), so a half-pulled trigger is half the pull.
-    const throttle = Math.max(this.throttle() ? 1 : 0, input.throttle);
-    const brakePedal = Math.max(this.brake() ? 1 : 0, input.brake);
+    const throttle = Math.max(this.throttle() ? 1 : 0, input.throttle, this.touchThrottle());
+    const brakePedal = Math.max(this.brake() ? 1 : 0, input.brake, this.touchBrake());
+    // A touch stick is a look like a pad's: it engages the glance, and letting
+    // go springs the camera back down the road.
+    if (this.touchLookX() || this.touchLookY()) {
+      this.gamepadLook(this.touchLookX() * 2.4, this.touchLookY() * 1.7);
+    }
     const rise = Math.max(this.up() ? 1 : 0, input.rise);
     const lower = Math.max(this.down() ? 1 : 0, input.lower);
     // A CAR's Up/Down is the camera's height; a FLIER's is its own altitude, and
     // that one belongs to the room (it is where the hits are decided). So while
     // flying the view height is parked and `rise`/`lower` go to the room.
-    if (this.roomFlying()) {
+    if (this.pilotActive()) {
       this.altitude.set(0);
     } else {
       this.altitude.set(integrateAltitude(this.altitude(), rise, lower, dt));
+    }
+    // A SOLO flight is this page's own physics: there is no room row to read a
+    // position from, so the plane is flown here and the camera follows it.
+    if (this.soloFlying()) {
+      // A touch stick has no D-pad beside it: for a solo plane, pushing the
+      // left stick up also climbs and pulling it down descends, which is the
+      // one gesture a phone has for both speed and height.
+      const touchClimb = this.touchThrottle() - this.touchBrake();
+      this.stepSoloFlight(
+        dt,
+        throttle,
+        brakePedal,
+        Math.max(rise, Math.max(0, touchClimb)),
+        Math.max(lower, Math.max(0, -touchClimb)),
+        Math.max(-1, Math.min(1, input.steering || this.steerDirection() || this.touchSteer())),
+      );
+      this.stepPropPhysics(dt);
+      this.updateEngineSound(this.speed(), throttle, brakePedal);
+      this.layoutWorld();
+      this.raf = requestAnimationFrame(this.tick);
+      return;
     }
     if (this.multiplayer.online()) {
       const firing = this.fire() || this.clickFire || input.fire;
@@ -2639,11 +3411,16 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       this.multiplayer.setInput({
         throttle: throttle > 0.05,
         brake: brakePedal > 0.05,
-        steering: input.steering || this.steerDirection(),
+        steering: input.steering || this.steerDirection() || this.touchSteer(),
         fire: firing,
         rise: rise > 0.05,
         lower: lower > 0.05,
         wall: walled,
+        // The turret is the driver's view, or the room's radar (see `stepTurret`).
+        aim: this.turretAim(),
+        auto: this.turretMode() !== 'manual',
+        prefer: this.turretMode() === 'foe' ? 'foe' : 'near',
+        jump: jumping,
       });
       // The pose this frame belongs to: 120 ms behind the newest snapshot, so
       // the camera moves at the display's rate instead of the room's.
@@ -2658,6 +3435,9 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       // The chip that explains a stopped car. The room's own speed catches up
       // on the next snapshot; this keeps the HUD true in the meantime.
       if (walled) {
+        if (this.collision() !== 'building') {
+          this.battle.reportCollision('building', this.reverseControl());
+        }
         this.collision.set('building');
       } else if (this.collision() === 'building') {
         this.collision.set(null);
@@ -2687,6 +3467,14 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     );
     this.steerLock.set(frame.steer);
     this.slipDeg.set(frame.slipDeg);
+    // The kicker: a press at speed, then the arc. A room's hop belongs to the
+    // room (it is where the hits are decided), so this is the solo car's own.
+    if (jumping && this.hopAltitude() <= 0 && Math.abs(frame.speedMph) >= JUMP.minMph) {
+      this.hopMps = JUMP.launchMps;
+    }
+    const hop = stepHop(this.hopAltitude(), this.hopMps, dt);
+    this.hopAltitude.set(hop.altitudeM);
+    this.hopMps = hop.climbMps;
     let mph = frame.speedMph;
     const nextBearing = frame.bearing;
     const currentLat = this.driveLat();
@@ -2694,6 +3482,16 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     if (currentLat === null || currentLon === null) {
       this.resetVehiclePose();
       return;
+    }
+    // The room's players are the assistant service's job; the road's own NPC
+    // traffic is this page's. Look a car's length and a reaction ahead, at a
+    // human rate, so the warning is before the bumper rather than after it.
+    if (Math.abs(mph) > 6 && now - this.lastTrafficWarningAt > 4_000) {
+      const ahead = offsetPoint(currentLat, currentLon, 13, frame.moveBearing);
+      if (this.trafficBlockedAt(ahead, frame.moveBearing)) {
+        this.lastTrafficWarningAt = now;
+        this.battle.reportCollision('traffic');
+      }
     }
     // Signed on purpose: reverse is the same step with the sign flipped, so
     // `offsetPoint` walks back down the road the car came from. The start of
@@ -2707,13 +3505,21 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     const candidate = offsetPoint(currentLat, currentLon, stepM, frame.moveBearing);
     this.speed.set(mph);
     // Gated on the STEP, not the speed: a car crawling at 0.5 mph went through
-    // walls because a speed gate is a hole you can drive through slowly.
+    // walls because a speed gate is a hole you can drive through slowly. The
+    // gate is a millimetre, not five: a blocked car is put back to 0 mph every
+    // frame, so the throttle re-arms it at a fraction of an mph, and a 5 mm gate
+    // let those frames through untested — the car crept INTO the wall it had
+    // just been refused by, which is how one ends up sitting inside a footprint.
     const blocked =
-      Math.abs(stepM) > 0.005 &&
-      this.buildingCollisionAt(candidate, nextBearing, now, true, {
-        lat: currentLat,
-        lon: currentLon,
-      });
+      Math.abs(stepM) > 0.001 &&
+      this.buildingCollisionAt(
+        candidate,
+        nextBearing,
+        now,
+        true,
+        { lat: currentLat, lon: currentLon },
+        stepM,
+      );
     // The road's own cars are solid too, but they MOVE: a wall is scraped past
     // (`slideAround`), a car is hit and the traffic moves on.
     const trafficHit =
@@ -2723,6 +3529,9 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       : null;
     if (trafficHit) {
       this.speed.set(0);
+      if (this.collision() !== 'traffic') {
+        this.battle.reportCollision('traffic');
+      }
       this.collision.set('traffic');
       this.lastInfractionMs = performance.now();
     } else if (blocked && !slide) {
@@ -2735,7 +3544,32 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       // key was released and pressed again). Steering while the chip is up is
       // `slideAround`'s whole job.
       this.speed.set(0);
+      if (this.collision() !== 'building') {
+        this.battle.reportCollision('building', this.reverseControl());
+      }
       this.collision.set('building');
+      // Close to the wall, then let the wheel answer (see `creepToWall` and
+      // `shuffleAgainstWall`): a car left standing off a building it had bumped
+      // was frozen, because the nose is priced by a speed the wall had just
+      // zeroed. A car already INSIDE a footprint is worse than stopped — see
+      // `pushOutOfBuilding`.
+      const posed = { lat: currentLat, lon: currentLon };
+      const embedded = this.buildingCollisionAt(posed, this.driveBearing(), now, true);
+      const tucked = embedded
+        ? this.pushOutOfBuilding(currentLat, currentLon, now)
+        : this.creepToWall(currentLat, currentLon, stepM, frame.moveBearing, now);
+      if (tucked) {
+        this.driveLat.set(tucked.lat);
+        this.driveLon.set(tucked.lon);
+        this.travelled.set(previousMetres + tucked.step);
+      }
+      this.shuffleAgainstWall(
+        tucked?.lat ?? currentLat,
+        tucked?.lon ?? currentLon,
+        direction,
+        now,
+        dt,
+      );
     } else {
       const moved = slide ?? candidate;
       const heading = slide ? slide.bearing : nextBearing;
@@ -2769,6 +3603,33 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     this.raf = requestAnimationFrame(this.tick);
   };
 
+  /**
+   * Where the page asks its barrel to point.
+   *
+   * The driver's view is the request: a free look turns the turret (Q/E, a
+   * stick or a drag), and with the look home it is the car's nose. While the
+   * radar is armed the room ignores this and points the barrel itself.
+   */
+  private turretAim(): number {
+    const bearing = this.driveBearing();
+    const yaw = this.lookActive() ? this.lookYaw() : 0;
+    return (((bearing + yaw) % 360) + 360) % 360;
+  }
+
+  /** Cycle the turret: nearest car → the phoenix → manual → nearest car. */
+  cycleTurretMode(): void {
+    const order = ['near', 'foe', 'manual'] as const;
+    const next = order[(order.indexOf(this.turretMode()) + 1) % order.length];
+    this.turretMode.set(next);
+    this.showNotice(
+      next === 'manual'
+        ? 'Turret follows the view'
+        : next === 'foe'
+          ? 'Turret radar: the phoenix'
+          : 'Turret radar: nearest car',
+    );
+  }
+
   /** Turn the camera on the car: the horizon, the ground, the whole circle. */
   toggleFreeLook(): void {
     const on = !this.lookActive();
@@ -2778,7 +3639,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     if (on) {
       // Start where the driving camera already is, so switching on never jumps.
       this.lookYaw.set(0);
-      this.lookPitch.set(cityCameraView('hood', this.altitude()).pitch);
+      this.lookPitch.set(cityCameraView('hood', this.viewAltitude()).pitch);
       this.standDownRoamRetry();
     }
     this.lookActive.set(on);
@@ -2794,7 +3655,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
    * the mode off cannot move the picture.
    */
   private releaseStickLook(dtSec: number): void {
-    const home = cityCameraView('hood', this.altitude()).pitch;
+    const home = cityCameraView('hood', this.viewAltitude()).pitch;
     const step = lookReturnStep(this.lookYaw(), this.lookPitch(), home, dtSec);
     this.lookYaw.set(step.yaw);
     this.lookPitch.set(step.pitch);
@@ -2832,7 +3693,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   private gamepadLook(yaw: number, pitch: number): void {
     if (!this.lookActive()) {
       this.lookYaw.set(0);
-      this.lookPitch.set(cityCameraView('hood', this.altitude()).pitch);
+      this.lookPitch.set(cityCameraView('hood', this.viewAltitude()).pitch);
       this.lookActive.set(true);
       this.lookStickEngaged = true;
       this.standDownRoamRetry();
@@ -2845,7 +3706,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   resetLook(): void {
     this.lookStickEngaged = false;
     this.lookYaw.set(0);
-    this.lookPitch.set(cityCameraView('hood', this.altitude()).pitch);
+    this.lookPitch.set(cityCameraView('hood', this.viewAltitude()).pitch);
     this.paintCity(true);
   }
 
@@ -2991,26 +3852,6 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     }
     const map = this.cityMap;
     if ((changed || wasAuto) && map && this.cityReady()) {
-      this.applyTimeOfDay(map);
-    }
-  }
-
-  /**
-   * The material every building in the district is made of.
-   *
-   * One tone, two shades: the base layer's buildings and the clone layer's
-   * take the same stone in different cuts, so picking a material does not put
-   * the whole street back on one repeated wall. Both facade images are
-   * regenerated for the hour already showing, and the choice outlives a reload.
-   */
-  setFacadeTone(tone: FacadeTone): void {
-    if (tone === this.facadeTone()) {
-      return;
-    }
-    this.facadeTone.set(tone);
-    localStorage.setItem(FACADE_STORAGE_KEY, tone);
-    const map = this.cityMap;
-    if (map && this.cityReady()) {
       this.applyTimeOfDay(map);
     }
   }
@@ -3214,6 +4055,18 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
 
   /** Where the patrol cars are, as the model layer draws them. */
   private policePlacements(): TrafficPlacement[] {
+    // In a room the CRUISERS are the room's: it owns their pursuit and the
+    // points their rounds cost. A page-side patrol here would be a second police
+    // force that could not touch the score.
+    if (this.multiplayer.playerId()) {
+      return this.multiplayer.police().map((unit) => ({
+        lat: unit.lat,
+        lon: unit.lon,
+        headingDeg: unit.bearing,
+        tone: 'white' as const,
+        police: true,
+      }));
+    }
     const route = this.cumulative();
     const length = route.length ? route[route.length - 1] : 0;
     if (length < 10 || !this.patrol.length) {
@@ -3298,6 +4151,9 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       if (this.chaser >= 0) {
         if (this.policeMode() !== 'chase') {
           this.chaseAtMs = now;
+          // The first round comes after a beat of lights, not on the frame the
+          // chase starts: a cruiser that shoots from nowhere is not a warning.
+          this.lastPoliceShotAt = now;
         }
         // The infraction is ANSWERED by this pursuit: without consuming it, a
         // stop that ends re-triggers on the same ten-second stamp and the car
@@ -3349,6 +4205,13 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       unit.mode = 'chase';
       const step = chaseMph * DRIVE.mphToMetresPerSec * dt;
       const delta = this.signedGap(unit.metres, travelled, length);
+      if (
+        Math.abs(delta) <= POLICE.fireM &&
+        now - this.lastPoliceShotAt >= POLICE.fireMs
+      ) {
+        this.lastPoliceShotAt = now;
+        this.fireSoloPoliceShot(unit, now);
+      }
       if (Math.abs(delta) <= POLICE.caughtM) {
         unit.mode = 'pulled';
         unit.atMs = now;
@@ -3365,6 +4228,82 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       }
     }
     this.paintPoliceMarkers(route);
+  }
+
+  /**
+   * One round from the chasing cruiser, with the gap it has to cross.
+   *
+   * Solo has no room simulation, so this is a hit-scan shot the page can DRAW:
+   * the ball crosses the gap over `POLICE.shotFlightMs`, then takes a point. It
+   * is deliberately not a second physics engine — the room still owns every
+   * real paintball — but it is visible and it is charged, which is what the
+   * solo police were missing.
+   */
+  private fireSoloPoliceShot(unit: PoliceUnit, now: number): void {
+    const from = routePoint(
+      this.sequence(),
+      this.cumulative(),
+      unit.metres,
+      0,
+    );
+    const to = this.cityPoint();
+    if (!from || !to) {
+      return;
+    }
+    this.soloShotId += 1;
+    this.soloPoliceShots.push({
+      id: 9_000_000 + this.soloShotId,
+      fromLat: from.lat,
+      fromLon: from.lon,
+      toLat: to.lat,
+      toLon: to.lon,
+      atMs: now,
+    });
+    if (this.soloPoliceShots.length > 8) {
+      this.soloPoliceShots.shift();
+    }
+    if (this.soundOn()) {
+      this.engineSound.shot();
+    }
+  }
+
+  /** Land every police round whose flight has finished, and charge for it. */
+  private updateSoloPoliceShots(now: number): void {
+    if (!this.soloPoliceShots.length) {
+      return;
+    }
+    const live: SoloPoliceShot[] = [];
+    for (const shot of this.soloPoliceShots) {
+      if (now - shot.atMs < POLICE.shotFlightMs) {
+        live.push(shot);
+        continue;
+      }
+      this.soloPenalties.update((count) => count + 1);
+      this.sayPaint('Police fire — 1 point gone', 'tagged');
+    }
+    this.soloPoliceShots = live;
+  }
+
+  /** The rounds to draw: the room's in a room, the patrol's in solo. */
+  private visibleShots(): readonly MultiplayerShot[] {
+    if (this.multiplayer.online()) {
+      return this.multiplayer.shots();
+    }
+    const now = performance.now();
+    return this.soloPoliceShots.map((shot) => {
+      const progress = clamp(
+        (now - shot.atMs) / POLICE.shotFlightMs,
+        0,
+        1,
+      );
+      return {
+        id: shot.id,
+        shooter: 'police',
+        lat: shot.fromLat + (shot.toLat - shot.fromLat) * progress,
+        lon: shot.fromLon + (shot.toLon - shot.fromLon) * progress,
+        altitude: 1.15 + Math.sin(progress * Math.PI) * 0.35,
+      };
+    });
   }
 
   /**
@@ -3414,6 +4353,8 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       dir: 1 as const,
       atMs: now,
     }));
+    this.soloPoliceShots = [];
+    this.lastPoliceShotAt = now;
     this.chaser = -1;
     this.overLimitMs = 0;
     this.calmMs = 0;
@@ -3424,6 +4365,8 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   /** A street, a stop or a teardown: no cruisers and no lights. */
   private stopPolice(): void {
     this.patrol = [];
+    this.soloPoliceShots = [];
+    this.lastPoliceShotAt = 0;
     this.chaser = -1;
     this.overLimitMs = 0;
     this.calmMs = 0;
@@ -4297,7 +5240,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       const point = this.cityPoint();
       // The street's zoom is its HEIGHT, so it is derived from this stage: the
       // same eye on a phone and on a TV (see `eyeZoom`).
-      const camera = cityCameraView('hood', this.altitude(), host.clientHeight);
+      const camera = cityCameraView('hood', this.viewAltitude(), host.clientHeight);
       const lat = point?.lat ?? this.lat() ?? PRESETS[0].lat;
       const lon = point?.lon ?? this.lon() ?? PRESETS[0].lon;
       const map = new maplibregl.Map({
@@ -4658,7 +5601,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       }
       try {
         const value = map.getPaintProperty(layer, property);
-        // Water cycles four phases, so any of them is the water it painted.
+        // Water cycles eight phases, so any of them is the water it painted.
         const wanted = typeof image === 'string' ? [image] : image;
         if (typeof value === 'string' && wanted.includes(value)) {
           painted.add(label);
@@ -4916,6 +5859,43 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         map.updateImage(id, tintGroundImage(waterPatternImage(index, hour === 'night', sun), tint));
       }
     });
+    // And the bank: a night shore is dimmer, not a lit rim on dark water.
+    if (map.getLayer(SHORE.washLayer)) {
+      map.setPaintProperty(
+        SHORE.washLayer,
+        'line-color',
+        hour === 'night' ? SHORE.washNight : SHORE.washDay,
+      );
+      map.setPaintProperty(
+        SHORE.washLayer,
+        'line-opacity',
+        shoreWashOpacity(this.waterPhase, hour === 'night'),
+      );
+    }
+    if (map.getLayer(SHORE.breakerLayer)) {
+      map.setPaintProperty(
+        SHORE.breakerLayer,
+        'line-color',
+        hour === 'night' ? SHORE.breakerNight : SHORE.breakerDay,
+      );
+      map.setPaintProperty(
+        SHORE.breakerLayer,
+        'line-opacity',
+        shoreBreakerOpacity(this.waterPhase, hour === 'night'),
+      );
+    }
+    if (map.getLayer(SHORE.foamLayer)) {
+      map.setPaintProperty(
+        SHORE.foamLayer,
+        'line-color',
+        hour === 'night' ? SHORE.foamNight : SHORE.foamDay,
+      );
+      map.setPaintProperty(
+        SHORE.foamLayer,
+        'line-opacity',
+        shoreFoamOpacity(this.waterPhase, hour === 'night'),
+      );
+    }
     const building = 'building-3d';
     if (map.getLayer(building)) {
       // A pattern REPLACES the extrusion colour in MapLibre, so a textured
@@ -5147,7 +6127,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
    * greens this page paints itself, so a park, a garden and a verge keep their
    * own tints (`GREEN_COLOR`) instead of being flattened into one green.
    *
-   * Water is four phases of one ripple field and the page cycles them (see
+   * Water is eight phases of one ripple field and the page cycles them (see
    * `startWater`), because a still tile is a puddle. A fill pattern is a
    * data-CONSTANT property, so movement has to be a different IMAGE rather than
    * a translated one — translating would slide the water off its shoreline.
@@ -5262,6 +6242,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         // A waterway keeps its own blue.
       }
     }
+    this.addShoreline(map, beforeBuildings, night);
     // Under the buildings, like the fill it textures: a blade over a roof is
     // grass growing out of an office block.
     if (!map.getLayer('drive-green-grass')) {
@@ -5287,9 +6268,40 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   }
 
   /**
+   * The bank: a wash and a foam line on the outline the water fill is clipped
+   * to.
+   *
+   * A line layer on a polygon source-layer draws that polygon's rings, so the
+   * shore follows every lake and bay the basemap knows without a second set of
+   * geometry. The wash is blurred and wide, the foam is narrow and bright, and
+   * the breaker between them only rises at the top of the breath — see
+   * `shoreLineLayers`. All three are inserted under the buildings like the
+   * patterns they edge, and a basemap that will not draw them keeps its hard
+   * coastline rather than failing.
+   */
+  private addShoreline(
+    map: maplibregl.Map,
+    beforeBuildings: string | undefined,
+    night: boolean,
+  ): void {
+    if (!map.getLayer('water') || !map.getSource(SHORE.source)) {
+      return;
+    }
+    try {
+      for (const layer of shoreLineLayers(night, this.waterPhase)) {
+        if (!map.getLayer(layer.id)) {
+          map.addLayer(layer, beforeBuildings);
+        }
+      }
+    } catch {
+      // A basemap that draws no water polygons keeps its own coastline.
+    }
+  }
+
+  /**
    * Cycle the water's ripple phases, and stop when the map goes.
    *
-   * Four pre-built phases cost one paint call each and no upload. A hidden tab
+   * Eight pre-built phases cost one paint call each and no upload. A hidden tab
    * paints nothing, and a CPU rasteriser is left alone entirely: one repaint of
    * this scene is measured in seconds there (see `addVehicleModels`), so a
    * moving surface would be the whole page's budget.
@@ -5319,6 +6331,36 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
           if (target.getLayer(line)) {
             target.setPaintProperty(line, 'line-pattern', id);
           }
+        }
+        // The foam breaks with the same ripple that carries it, and the wash
+        // recedes behind it, so the bank is not a border drawn once and left.
+        const night = this.timeOfDay() === 'night';
+        if (target.getLayer(SHORE.foamLayer)) {
+          target.setPaintProperty(
+            SHORE.foamLayer,
+            'line-opacity',
+            shoreFoamOpacity(this.waterPhase, night),
+          );
+        }
+        if (target.getLayer(SHORE.breakerLayer)) {
+          target.setPaintProperty(
+            SHORE.breakerLayer,
+            'line-opacity',
+            shoreBreakerOpacity(this.waterPhase, night),
+          );
+          // It spreads as it brightens, so the peak is a band, not a line.
+          target.setPaintProperty(
+            SHORE.breakerLayer,
+            'line-width',
+            shoreBreakerWidth(this.waterPhase),
+          );
+        }
+        if (target.getLayer(SHORE.washLayer)) {
+          target.setPaintProperty(
+            SHORE.washLayer,
+            'line-opacity',
+            shoreWashOpacity(this.waterPhase, night),
+          );
         }
       } catch {
         // A cycle that stops leaves the last phase, which is still water.
@@ -6301,9 +7343,14 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         source: PAINT_DECAL_SOURCE,
         paint: {
           'circle-color': ['get', 'color'],
-          'circle-radius': ['interpolate', ['linear'], ['zoom'], 13, 4, 16, 12, 18, 20, 20, 30],
-          'circle-opacity': 0.72,
-          'circle-blur': 0.3,
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 13, 5, 16, 14, 18, 24, 20, 34],
+          'circle-opacity': 0.82,
+          'circle-blur': 0.25,
+          // A wet rim: a plain dot reads as a badge on the road at the driving
+          // zoom, while an edge of the same paint reads as a splash.
+          'circle-stroke-width': 1.5,
+          'circle-stroke-color': ['get', 'color'],
+          'circle-stroke-opacity': 0.9,
         },
       },
       before,
@@ -6598,9 +7645,9 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     // A flier's camera rides ITS height; a car's rides the view height Up and
     // Down move. Both are a zoom-out and a tip toward a plan view, never a
     // camera placed at an altitude (see the note below).
-    const view = this.roomFlying()
+    const view = this.pilotActive()
       ? flightCameraView(this.flightAltitude(), stage, this.flightPitch())
-      : cityCameraView('hood', this.altitude(), stage);
+      : cityCameraView('hood', this.viewAltitude(), stage);
     // What this frame actually aimed at, on the HUD beside the pose: "the map
     // zoomed out on its own" is answered by a number instead of a probe (bench
     // 2026-12-05: a beach band read 1.0 sand and the framing had fallen to the
@@ -6721,16 +7768,18 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     ) {
       return false;
     }
-    const mps = Math.max(0, latest.speedMph) * 0.44704;
+    // Reverse looks the OTHER way. These samples run along the nose, so a car
+    // backing away from a building was vetoed by the very footprint it was
+    // leaving — and a room HOLDS a vetoed car, so it could never back out.
+    const heading = latest.speedMph < 0 ? latest.bearing + 180 : latest.bearing;
+    const mps = Math.abs(latest.speedMph) * 0.44704;
     const lead = Math.min(0.4, Math.max(0, now - latest.atMs) / 1000 + 0.15);
     const aheadM = Math.max(CAR_BODY.halfLengthM + 1, mps * lead + CAR_BODY.halfLengthM);
     const samples: { lat: number; lon: number }[] = [];
     for (let along = 0; along <= aheadM; along += 2) {
-      const spine = offsetPoint(latest.lat, latest.lon, along, latest.bearing);
+      const spine = offsetPoint(latest.lat, latest.lon, along, heading);
       for (const side of [-CAR_BODY.halfWidthM, 0, CAR_BODY.halfWidthM]) {
-        samples.push(
-          offsetPoint(spine.lat, spine.lon, side, latest.bearing + (side >= 0 ? 90 : -90)),
-        );
+        samples.push(offsetPoint(spine.lat, spine.lon, side, heading + (side >= 0 ? 90 : -90)));
       }
     }
     const projected = samples.map((point) => map.project([point.lon, point.lat]));
@@ -6764,6 +7813,13 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     now: number,
     force = false,
     from: { lat: number; lon: number } | null = null,
+    /** How far the step travels, signed: negative is reverse. */
+    travelM = 0,
+    /**
+     * The bearing `from` was held at, when the step is a TURN rather than a
+     * move: a shuffle must not be refused by a corner that was already inside.
+     */
+    beforeBearing = bearing,
   ): boolean {
     const map = this.cityMap;
     if (
@@ -6778,7 +7834,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     this.lastCollisionCheck = now;
     const body = (lat: number, lon: number) => carBodyPoints(lat, lon, bearing);
     const samples = body(candidate.lat, candidate.lon);
-    const before = from ? body(from.lat, from.lon) : [];
+    const before = from ? carBodyPoints(from.lat, from.lon, beforeBearing) : [];
     const projected = [...samples, ...before].map((point) =>
       map.project([point.lon, point.lat]),
     );
@@ -6811,6 +7867,16 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         return true;
       }
       if (!inside(samples[0])) {
+        return false;
+      }
+      if (travelM < 0) {
+        // Backing out is always allowed. A car whose centre is already inside a
+        // footprint was welded there for good: the probe below reads the
+        // footprint AHEAD, which is the building the car is sitting in, so every
+        // direction — reverse included — answered "wall" and nothing on the
+        // controls moved it (a 120 mph frame is 2.7 m, and a tile that lands
+        // late puts a footprint under a car that was clear). A reverse step only
+        // goes back the way the car came in.
         return false;
       }
       // Inside a footprint and still advancing into it: a wall behind the car
@@ -6850,12 +7916,112 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     for (const turn of SLIDE_TURNS) {
       const trial = (bearing + turn + 360) % 360;
       const step = offsetPoint(lat, lon, stepM, trial);
-      if (!this.buildingCollisionAt(step, trial, now, true, { lat, lon })) {
+      if (!this.buildingCollisionAt(step, trial, now, true, { lat, lon }, stepM)) {
         return { lat: step.lat, lon: step.lon, bearing: trial };
       }
     }
     return null;
   }
+
+  /**
+   * Close the last few centimetres to a wall instead of standing off it.
+   *
+   * A blocked step was dropped WHOLE, so the car ended the frame as deep into
+   * the footprint as one frame of travel (0.86 m at 70 mph) — embedded, not
+   * merely stopped. An embedded car cannot shuffle its nose, because every
+   * degree of turn digs another corner in, so reversing was the only way off a
+   * wall it had bumped — which is what "it gets stuck on buildings" was.
+   * Halving the step until it fits leaves the car FLUSH: nose at the wall, body
+   * clear, wheel still able to answer.
+   */
+  private creepToWall(
+    lat: number,
+    lon: number,
+    stepM: number,
+    moveBearing: number,
+    now: number,
+  ): { lat: number; lon: number; step: number } | null {
+    // The nose the car already has: the tuck is a MOVE, not a turn.
+    const bearing = this.driveBearing();
+    const step = tuckTowardWall(stepM, (trial) => {
+      const point = offsetPoint(lat, lon, trial, moveBearing);
+      return !this.buildingCollisionAt(point, bearing, now, true, { lat, lon }, trial);
+    });
+    if (step === null) {
+      return null;
+    }
+    const point = offsetPoint(lat, lon, step, moveBearing);
+    return { lat: point.lat, lon: point.lon, step };
+  }
+
+  /**
+   * Back a car that is INSIDE a footprint out the way it came in.
+   *
+   * The collision test can miss a crossing — a tile that lands under a car that
+   * was clear, or a frame of travel (0.86 m at 70 mph) that slips between two of
+   * its samples — and a body whose centre is inside a footprint answers "wall"
+   * to every direction there is: forward, sideways, and the shuffle. That is the
+   * weld the drive reported as "stuck after a collision": the only thing left
+   * was reverse, and most drivers never found it. Backing out in half metres
+   * puts the car on the near side of the wall in ONE frame — a bump, not a weld.
+   */
+  private pushOutOfBuilding(
+    lat: number,
+    lon: number,
+    now: number,
+  ): { lat: number; lon: number; step: number } | null {
+    // The nose it came in on, not the way the wheels were taking it.
+    const bearing = this.driveBearing();
+    const step = backOutOfFootprint((back) => {
+      const point = offsetPoint(lat, lon, -back, bearing);
+      // No `from`: this asks whether ANY of the body is still inside.
+      return !this.buildingCollisionAt(point, bearing, now, true);
+    });
+    if (step === null) {
+      return null;
+    }
+    const point = offsetPoint(lat, lon, step, bearing);
+    return { lat: point.lat, lon: point.lon, step };
+  }
+
+  /**
+   * A car held by a wall still turns its wheels.
+   *
+   * The nose is priced by speed (`stepVehicle`) and a wall stops the speed, so a
+   * car that came to rest against a building could never steer away from it: the
+   * throttle kept it at 0 mph and the wheel did nothing, and the only way out
+   * was to reverse off the wall and line up again. The room has the same rule
+   * for the same reason (`WALL_TURN_DEG_PER_SEC`, 24°/s): a slow shuffle, never
+   * a turntable. Every turn is TESTED before it is taken, so a wheel can never
+   * rotate a corner into the wall it is standing against.
+   */
+  private shuffleAgainstWall(
+    lat: number,
+    lon: number,
+    steering: number,
+    now: number,
+    dtSec: number,
+  ): void {
+    const bearing = this.driveBearing();
+    // Tested against the body the car has NOW, so a corner already inside the
+    // wall does not refuse every degree of the shuffle — only a NEW corner
+    // entering does.
+    const turned = shuffleNose(
+      bearing,
+      steering,
+      dtSec,
+      (trial) =>
+        !this.buildingCollisionAt({ lat, lon }, trial, now, true, { lat, lon }, 0, bearing),
+    );
+    if (turned !== null) {
+      this.driveBearing.set(turned);
+    }
+  }
+
+  /** Whether the pad's Y was down last frame: a mode key, not a pedal. */
+  private turretHeld = false;
+  /** Whether the pad's B was down last frame, so the kicker is a press. */
+  private padJumpHeld = false;
 
   private readGamepad(dtSec = 0): {
     steering: number;
@@ -6868,6 +8034,10 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     /** Degrees of turn this frame from the right stick (see `gamepadLook`). */
     lookYaw: number;
     lookPitch: number;
+    /** Y: the turret mode, a press rather than a hold. */
+    turret: boolean;
+    /** B: the kicker, also a press. */
+    jump: boolean;
   } {
     const gamepad = this.gamepadService.connectedGamepad();
     if (!gamepad || !gamepad.connected) {
@@ -6883,6 +8053,8 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         fire: false,
         lookYaw: 0,
         lookPitch: 0,
+        turret: false,
+        jump: false,
       };
     }
     const name = gamepad.id.replace(/\s+\(.*/, '').trim() || 'Game controller';
@@ -6918,13 +8090,14 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       // A is FIRE now, not a second accelerator: a pad's trigger is the pedal,
       // and the face button is the paintball gun's trigger.
       throttle: Math.max(press(7), Math.max(0, -stickUpDown)),
-      brake: Math.max(press(6), press(1), Math.max(0, stickUpDown)),
-      // The D-pad climbs and lowers the view, which is the pair a pad already has.
-      rise: press(12),
-      lower: press(13),
-      // A fires, and X stays a second way to fire: a pad that reports no travel
-      // on a trigger still shoots, and the room's cooldown paces both.
-      fire: press(0) > 0 || press(2) > 0,
+      brake: Math.max(press(6), Math.max(0, stickUpDown)),
+      // The buttons are the PLAYER's: the settings sheet can move every one of
+      // these, so this reads the map rather than the W3C default.
+      rise: press(this.controlPad().viewUp),
+      lower: press(this.controlPad().viewDown),
+      fire: press(this.controlPad().fire) > 0,
+      turret: press(this.controlPad().turret) > 0,
+      jump: press(this.controlPad().jump) > 0,
       lookYaw: look.yaw,
       lookPitch: look.pitch,
     };
@@ -6976,7 +8149,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       // rows and draws them itself (see `renderVehicleModels`).
       this.setVehiclePlayers(players, selfId);
       this.setVehicleTraffic(traffic);
-      this.setVehiclePaint(this.multiplayer.shots(), this.multiplayer.splats());
+      this.setVehiclePaint(this.visibleShots(), this.multiplayer.splats());
       this.addMultiplayerAirLayer(map, !this.vehicle3d);
       map.triggerRepaint();
       return;
@@ -7026,7 +8199,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     this.addMultiplayerAirLayer(map, !withModels);
     this.setVehiclePlayers(players, selfId);
     this.setVehicleTraffic(traffic);
-    this.setVehiclePaint(this.multiplayer.shots(), this.multiplayer.splats());
+    this.setVehiclePaint(this.visibleShots(), this.multiplayer.splats());
   }
 
   /**
@@ -7174,7 +8347,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       this.removeTrafficDots();
       this.setVehiclePlayers(this.multiplayer.players(), this.multiplayer.playerId());
       this.setVehicleTraffic(this.roadPlacements());
-      this.setVehiclePaint(this.multiplayer.shots(), this.multiplayer.splats());
+      this.setVehiclePaint(this.visibleShots(), this.multiplayer.splats());
       // The models exist now, so the standing hydrants become bodies and their
       // sprites stop drawing.
       this.refreshStreetDetails();
@@ -7213,10 +8386,14 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       }
       const mesh = vehicleMesh();
       const simple = simpleVehicleMesh();
+      const truck = monsterTruckMesh();
+      const police = policeMesh();
+      const dust = bossFootfallMesh();
       const light = policeLightMesh();
       const turret = paintballTurretMesh();
       const ball = paintballMesh();
       const hydrant = hydrantMesh();
+      const ship = ussArizonaMesh();
       const plane = planeMesh();
       const upload = (
         target: number,
@@ -7248,6 +8425,8 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         body: buffersOf(bossMesh(kind)),
         left: buffersOf(bossLimbMesh(kind, -1)),
         right: buffersOf(bossLimbMesh(kind, 1)),
+        legLeft: buffersOf(bossLegMesh(kind, -1)),
+        legRight: buffersOf(bossLegMesh(kind, 1)),
       });
       return {
         gl,
@@ -7264,6 +8443,22 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         simpleColours: upload(gl.ARRAY_BUFFER, simple.colours),
         simpleIndices: upload(gl.ELEMENT_ARRAY_BUFFER, simple.indices),
         simpleCount: simple.indices.length,
+        truckPositions: upload(gl.ARRAY_BUFFER, truck.positions),
+        truckNormals: upload(gl.ARRAY_BUFFER, truck.normals),
+        truckShade: truck.shade ? upload(gl.ARRAY_BUFFER, truck.shade) : null,
+        truckColours: upload(gl.ARRAY_BUFFER, truck.colours),
+        truckIndices: upload(gl.ELEMENT_ARRAY_BUFFER, truck.indices),
+        truckCount: truck.indices.length,
+        policePositions: upload(gl.ARRAY_BUFFER, police.positions),
+        policeNormals: upload(gl.ARRAY_BUFFER, police.normals),
+        policeColours: upload(gl.ARRAY_BUFFER, police.colours),
+        policeIndices: upload(gl.ELEMENT_ARRAY_BUFFER, police.indices),
+        policeCount: police.indices.length,
+        dustPositions: upload(gl.ARRAY_BUFFER, dust.positions),
+        dustNormals: upload(gl.ARRAY_BUFFER, dust.normals),
+        dustShade: dust.shade ? upload(gl.ARRAY_BUFFER, dust.shade) : null,
+        dustIndices: upload(gl.ELEMENT_ARRAY_BUFFER, dust.indices),
+        dustCount: dust.indices.length,
         lightPositions: upload(gl.ARRAY_BUFFER, light.positions),
         lightNormals: upload(gl.ARRAY_BUFFER, light.normals),
         lightShade: light.shade ? upload(gl.ARRAY_BUFFER, light.shade) : null,
@@ -7285,6 +8480,12 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         hydrantColours: hydrant.colours ? upload(gl.ARRAY_BUFFER, hydrant.colours) : null,
         hydrantIndices: upload(gl.ELEMENT_ARRAY_BUFFER, hydrant.indices),
         hydrantCount: hydrant.indices.length,
+        shipPositions: upload(gl.ARRAY_BUFFER, ship.positions),
+        shipNormals: upload(gl.ARRAY_BUFFER, ship.normals),
+        shipShade: ship.shade ? upload(gl.ARRAY_BUFFER, ship.shade) : null,
+        shipColours: ship.colours ? upload(gl.ARRAY_BUFFER, ship.colours) : null,
+        shipIndices: upload(gl.ELEMENT_ARRAY_BUFFER, ship.indices),
+        shipCount: ship.indices.length,
         planePositions: upload(gl.ARRAY_BUFFER, plane.positions),
         planeNormals: upload(gl.ARRAY_BUFFER, plane.normals),
         planeShade: plane.shade ? upload(gl.ARRAY_BUFFER, plane.shade) : null,
@@ -7627,15 +8828,23 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     const x = mercatorX(lon);
     const y = mercatorY(lat);
     const z = Math.max(0, altitudeMetres) * units;
-    const clip = (east: number): [number, number] => {
-      const cx = matrix[0] * east + matrix[4] * y + matrix[8] * z + matrix[12];
-      const cy = matrix[1] * east + matrix[5] * y + matrix[9] * z + matrix[13];
-      const cw = matrix[3] * east + matrix[7] * y + matrix[11] * z + matrix[15];
+    const clip = (east: number, north: number): [number, number] => {
+      const cx = matrix[0] * east + matrix[4] * north + matrix[8] * z + matrix[12];
+      const cy = matrix[1] * east + matrix[5] * north + matrix[9] * z + matrix[13];
+      const cw = matrix[3] * east + matrix[7] * north + matrix[11] * z + matrix[15];
       return [cx / cw, cy / cw];
     };
-    const [ax, ay] = clip(x);
-    const [bx, by] = clip(x + units);
-    const pixels = Math.hypot((bx - ax) * 0.5 * width, (by - ay) * 0.5 * height);
+    const [ax, ay] = clip(x, y);
+    const [eastX, eastY] = clip(x + units, y);
+    const [northX, northY] = clip(x, y + units);
+    // BOTH axes, and the wider one wins. Measuring EAST alone priced the ball
+    // by the DEPTH direction, which a pitched camera foreshortens to nothing:
+    // a ball 90 m up the road was measured at ~3 m a pixel and drawn as a 40 m
+    // disc. Across the screen is the scale a person actually sees.
+    const pixels = Math.max(
+      Math.hypot((eastX - ax) * 0.5 * width, (eastY - ay) * 0.5 * height),
+      Math.hypot((northX - ax) * 0.5 * width, (northY - ay) * 0.5 * height),
+    );
     if (!Number.isFinite(pixels) || pixels < 1e-6) {
       return fallback;
     }
@@ -7837,9 +9046,22 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     input: maplibregl.CustomRenderMethodInput,
   ): void {
     const state = this.vehicle3d;
+    // The lake's landmark is drawn from where the CAMERA is, not from the car:
+    // the view can be looking at the water from a street that is not on it, and
+    // a berth twelve kilometres away is not worth a draw call.
+    const centre = this.cityMap?.getCenter();
+    const drawShip =
+      !!state &&
+      state.shipCount > 0 &&
+      shipInReach(
+        centre ? { lat: centre.lat, lon: centre.lng } : null,
+        USS_ARIZONA_BERTH,
+        USS_ARIZONA_REACH_KM,
+      );
     if (
       !state ||
-      (!state.players.length &&
+      (!drawShip &&
+        !state.players.length &&
         !state.planes.length &&
         !state.foe &&
         !state.traffic.length &&
@@ -7926,7 +9148,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
           lon: player.lon,
           headingDeg: player.bearing,
           lengthMetres: length,
-          altitudeMetres: this.groundHeight(player.lat, player.lon),
+          altitudeMetres: this.groundHeight(player.lat, player.lon) + (player.altitude ?? 0),
           // A wrecked car rolls onto its side instead of blinking out: the
           // room respawns it a few seconds later, and a vanishing car reads as
           // a rendering fault rather than as a loss.
@@ -7941,8 +9163,9 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       );
     }
     this.noteVehiclePerf(performance.now() - startedMs);
-    // The roof marker, over each player's own car: a barrel aimed where the car
-    // faces, so a shot's direction is legible before it is fired.
+    // The roof turret, over each player's own car: a barrel aimed where the gun
+    // is POINTED, which is not always where the car faces — the room turns it on
+    // its own mount and reports the bearing (see `stepTurret`).
     if (state.turretCount && state.players.length) {
       // One colour: reading the car's palette would tint the barrel with the
       // last player's paint.
@@ -7963,9 +9186,11 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         this.setVehicleModel(gl, state, vehicleModelMatrix({
             lat: player.lat,
             lon: player.lon,
-            headingDeg: player.bearing,
+            // The room omits the turret while it sits on the nose, so the nose
+            // is the fallback and a page built before the turret still draws.
+            headingDeg: player.turret ?? player.bearing,
             lengthMetres: length,
-            altitudeMetres: this.groundHeight(player.lat, player.lon),
+            altitudeMetres: this.groundHeight(player.lat, player.lon) + (player.altitude ?? 0),
           }),
         );
         gl.drawElements(gl.TRIANGLES, state.turretCount, gl.UNSIGNED_SHORT, 0);
@@ -8019,7 +9244,9 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     const boss = foeKind ? state.bosses[foeKind] : null;
     if (state.foe && foeKind && boss) {
       this.bindVehiclePalette(gl, state, boss.body.colours);
-      const swing = bossSwingDegrees(foeKind, performance.now());
+      // One clock decides the beat and the stride; the matrices below read it,
+      // so a limb cannot beat on a different tick from the body it hangs off.
+      const clock = performance.now();
       const pose = {
         lat: state.foe.lat,
         lon: state.foe.lon,
@@ -8043,8 +9270,28 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       gl.vertexAttribPointer(state.aNormal, 3, gl.FLOAT, false, 0, 0);
       this.setVehicleShade(gl, state, boss.body.shade);
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, boss.body.indices);
-      this.setVehicleModel(gl, state, bossBodyMatrix(foeKind, pose, swing));
+      this.setVehicleModel(gl, state, bossBodyMatrix(foeKind, pose, clock));
       gl.drawElements(gl.TRIANGLES, boss.body.count, gl.UNSIGNED_SHORT, 0);
+
+      // Legs next, each from its own hip: this is what makes a walker step
+      // instead of rocking on the spot. Drawn before the arms so a hanging fist
+      // paints over a thigh rather than behind it.
+      for (const side of [1, -1] as const) {
+        const mesh = side === 1 ? boss.legRight : boss.legLeft;
+        // The phoenix has no legs; an empty element buffer is a draw nobody wants.
+        if (!mesh.count) {
+          continue;
+        }
+        gl.bindBuffer(gl.ARRAY_BUFFER, mesh.positions);
+        gl.vertexAttribPointer(state.aPos, 3, gl.FLOAT, false, 0, 0);
+        gl.bindBuffer(gl.ARRAY_BUFFER, mesh.normals);
+        gl.vertexAttribPointer(state.aNormal, 3, gl.FLOAT, false, 0, 0);
+        this.setVehicleShade(gl, state, mesh.shade);
+        this.bindVehiclePalette(gl, state, mesh.colours);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.indices);
+        this.setVehicleModel(gl, state, bossLegMatrix(foeKind, pose, side, clock));
+        gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_SHORT, 0);
+      }
 
       for (const side of [1, -1] as const) {
         const mesh = side === 1 ? boss.right : boss.left;
@@ -8055,8 +9302,42 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         this.setVehicleShade(gl, state, mesh.shade);
         this.bindVehiclePalette(gl, state, mesh.colours);
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.indices);
-        this.setVehicleModel(gl, state, bossLimbMatrix(foeKind, pose, side, swing));
+        this.setVehicleModel(gl, state, bossLimbMatrix(foeKind, pose, side, clock));
         gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_SHORT, 0);
+      }
+
+      // The footfalls: a ring of dust where each planted foot meets the road.
+      // Unlit on purpose — it is a mark on the ground, not a lit object, and a
+      // flat disc shaded like a body turns into a bright plate under the sun.
+      // Its fade is a COLOUR, because this layer has no blending: fresh dust,
+      // then the colour of the asphalt it lies on, at which point it is gone.
+      if (state.dustCount) {
+        this.setVehicleVertexColor(gl, state, false);
+        gl.uniform1f(state.uUnlit, 1);
+        gl.bindBuffer(gl.ARRAY_BUFFER, state.dustPositions);
+        gl.vertexAttribPointer(state.aPos, 3, gl.FLOAT, false, 0, 0);
+        gl.bindBuffer(gl.ARRAY_BUFFER, state.dustNormals);
+        gl.vertexAttribPointer(state.aNormal, 3, gl.FLOAT, false, 0, 0);
+        this.setVehicleShade(gl, state, state.dustShade);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, state.dustIndices);
+        for (const side of [1, -1] as const) {
+          const fall = bossFootfall(foeKind, clock, side);
+          if (fall.strength <= 0.002) {
+            continue;
+          }
+          const dust = [205, 198, 184];
+          const asphalt = [72, 74, 78];
+          gl.uniform3f(
+            state.uColor,
+            (asphalt[0] + (dust[0] - asphalt[0]) * fall.strength) / 255,
+            (asphalt[1] + (dust[1] - asphalt[1]) * fall.strength) / 255,
+            (asphalt[2] + (dust[2] - asphalt[2]) * fall.strength) / 255,
+          );
+          this.setVehicleModel(gl, state, bossFootfallMatrix(foeKind, pose, side, clock));
+          gl.drawElements(gl.TRIANGLES, state.dustCount, gl.UNSIGNED_SHORT, 0);
+        }
+        // Back to lit bodies: the traffic drawn next is shaded, not painted on.
+        gl.uniform1f(state.uUnlit, 0);
       }
     }
     // The road's own cars, in ordinary paints: orange and sky blue already mean
@@ -8066,31 +9347,71 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     // `GL_INVALID_OPERATION: glDrawElements: Insufficient buffer size` — the
     // whole road silently missing from a room where a turret was drawn first
     // (measured 2026-12-04, 931 draws and not one traffic car on screen).
-    if (state.traffic.length) {
-      gl.bindBuffer(gl.ARRAY_BUFFER, state.positions);
-      gl.vertexAttribPointer(state.aPos, 3, gl.FLOAT, false, 0, 0);
-      gl.bindBuffer(gl.ARRAY_BUFFER, state.normals);
-      gl.vertexAttribPointer(state.aNormal, 3, gl.FLOAT, false, 0, 0);
-      this.setVehicleShade(gl, state, state.shade);
-      if (state.aColor >= 0) {
-        gl.bindBuffer(gl.ARRAY_BUFFER, state.colours);
-        gl.vertexAttribPointer(state.aColor, 3, gl.UNSIGNED_BYTE, true, 0, 0);
+    // Two bodies now, so the buffers are bound per body rather than once: a
+    // block of saloons is one bind, then the truck, then back. The palette is
+    // still per car (it is the paint, which every body wears).
+    this.setVehicleVertexColor(gl, state, true);
+    let boundBody: 'saloon' | 'truck' | 'police' | null = null;
+    for (let index = 0; index < state.traffic.length; index += 1) {
+      const car = state.traffic[index];
+      // A cruiser is its own body: the saloon shape in black-and-white with a
+      // push bar. It used to be a tinted saloon, which is why every police car
+      // on the road was "a dark car with a light bar" rather than a cruiser.
+      const body = car.police ? 'police' : trafficBodyAt(index);
+      if (body !== boundBody) {
+        boundBody = body;
+        const truck = body === 'truck';
+        const police = body === 'police';
+        gl.bindBuffer(
+          gl.ARRAY_BUFFER,
+          police ? state.policePositions : truck ? state.truckPositions : state.positions,
+        );
+        gl.vertexAttribPointer(state.aPos, 3, gl.FLOAT, false, 0, 0);
+        gl.bindBuffer(
+          gl.ARRAY_BUFFER,
+          police ? state.policeNormals : truck ? state.truckNormals : state.normals,
+        );
+        gl.vertexAttribPointer(state.aNormal, 3, gl.FLOAT, false, 0, 0);
+        this.setVehicleShade(
+          gl,
+          state,
+          police ? null : truck ? state.truckShade : state.shade,
+        );
+        if (state.aColor >= 0) {
+          gl.bindBuffer(
+            gl.ARRAY_BUFFER,
+            police ? state.policeColours : truck ? state.truckColours : state.colours,
+          );
+          gl.vertexAttribPointer(state.aColor, 3, gl.UNSIGNED_BYTE, true, 0, 0);
+        }
+        gl.bindBuffer(
+          gl.ELEMENT_ARRAY_BUFFER,
+          police ? state.policeIndices : truck ? state.truckIndices : state.indices,
+        );
       }
-      this.setVehicleVertexColor(gl, state, true);
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, state.indices);
-    }
-    for (const car of state.traffic) {
-      const colour = car.police ? policeColor() : trafficColor(car.tone);
+      // The livery is already in the palette; white leaves those bytes alone.
+      const colour = body === 'police' ? [1, 1, 1] : trafficColor(car.tone);
       gl.uniform3f(state.uColor, colour[0], colour[1], colour[2]);
       this.setVehicleModel(gl, state, vehicleModelMatrix({
           lat: car.lat,
           lon: car.lon,
           headingDeg: car.headingDeg,
-          lengthMetres: length,
+          // The truck's own length, not the saloon's: its proportions are the
+          // mesh's, and drawing it at 4.6 m would make a squat tractor.
+          lengthMetres: body === 'truck' ? MONSTER_TRUCK_LENGTH_M : length,
           altitudeMetres: this.groundHeight(car.lat, car.lon),
         }),
       );
-      gl.drawElements(gl.TRIANGLES, state.count, gl.UNSIGNED_SHORT, 0);
+      gl.drawElements(
+        gl.TRIANGLES,
+        body === 'truck'
+          ? state.truckCount
+          : body === 'police'
+            ? state.policeCount
+            : state.count,
+        gl.UNSIGNED_SHORT,
+        0,
+      );
     }
     // The roof bars, last: a cruiser's livery is the body above, and the
     // flashing red-and-blue is what makes it a police car at fourteen pixels.
@@ -8153,6 +9474,32 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         gl.drawElements(gl.TRIANGLES, state.hydrantCount, gl.UNSIGNED_SHORT, 0);
       }
     }
+    // The lake's own landmark. One body, one draw call, drawn before the paint
+    // so a splat over her stern still lands on top of her: a 185 m ship is the
+    // only thing here that sits on water, and her waterline is the mesh's z = 0.
+    if (drawShip) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, state.shipPositions);
+      gl.vertexAttribPointer(state.aPos, 3, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, state.shipNormals);
+      gl.vertexAttribPointer(state.aNormal, 3, gl.FLOAT, false, 0, 0);
+      this.setVehicleShade(gl, state, state.shipShade);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, state.shipIndices);
+      // Grey hull, brown deck, black funnel caps: the palette is the whole of
+      // it, so the uniform is white (see `USS_ARIZONA_PARTS`).
+      this.bindVehiclePalette(gl, state, state.shipColours);
+      gl.uniform3f(state.uColor, PALETTE_WHITE[0], PALETTE_WHITE[1], PALETTE_WHITE[2]);
+      // Her altitude is the lake's surface: the map's own elevation under her,
+      // because z = 0 in a custom layer is sea level and Tempe is 355 m above it.
+      this.setVehicleModel(
+        gl,
+        state,
+        ussArizonaModelMatrix(
+          this.groundHeight(USS_ARIZONA_BERTH.lat, USS_ARIZONA_BERTH.lon),
+          performance.now(),
+        ),
+      );
+      gl.drawElements(gl.TRIANGLES, state.shipCount, gl.UNSIGNED_SHORT, 0);
+    }
     // The paint, last and over everything: the room owns both positions, so a
     // ball in flight and a splat on a car are the same numbers the points were
     // paid on. A ball rides its own altitude, which is what makes a lob an arc.
@@ -8213,7 +9560,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         // so the tail starts one behind it rather than under the ball.
         const trail = this.shotPath.get(shot.id);
         if (trail && trail.length > 1) {
-          const ghosts = [0.9, 0.78, 0.66, 0.54, 0.42];
+          const ghosts = [0.95, 0.87, 0.78, 0.68, 0.58, 0.47, 0.36, 0.27];
           for (let step = 0; step < ghosts.length; step += 1) {
             const behind = trail[trail.length - 2 - step];
             if (!behind) {
@@ -8406,6 +9753,8 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   }
 
   private layoutWorld(): void {
+    // The voice assistant needs the same pose and place list the map draws from.
+    this.battle.setPlaces(this.pois(), this.cityPoint());
     this.paintCity();
     this.paintMultiplayer();
   }

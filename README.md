@@ -93,8 +93,10 @@ pretends the roads are clear.
 `room.mjs` is a free-for-all **literal port of the desktop shell's
 `multiplayer.rs`**: the same speed integration (20 / -42 / -7 mph per second, a
 120 mph driving ceiling and 180 flying), the same arcade steering (3.2/s on,
-6/s centring, 58°/s of yaw easing with speed, up to 20° of slip), the same
-checkpoint laps (+3) and paintballs (60 m/s at 3°, 34 damage, a wreck worth 5,
+6/s centring, 58°/s of yaw easing with speed, a smoothstep slip ramp to 20°,
+and a tyre curve that flattens the scrub past full lock), the same kicker (a
+5 m hop in 0.6 s, from `2h/t` and `2h/t²`), the same checkpoint laps (+3) and
+paintballs (60 m/s at 3°, 34 damage, a wreck worth 5,
 respawn after 3 s), and the same 15 s grace window that makes a reload a resume
 rather than a second car. It speaks the wire the page already does —
 `{kind:'join', name, resumeToken, route, mode}`, an input every 33 ms carrying
@@ -119,6 +121,33 @@ enter. A page still cannot move a car, only refuse to move one, so the room
 remains the authority. The desktop shell's Rust room reads the field as absent
 (serde ignores it), so that room still drives through buildings until it holds
 the same veto.
+
+### The kicker, and why a plane leans
+
+A car can hop: **J**, the chip, or **B** on a pad, at 18 mph or more. The hop is
+priced the way a platformer's jump is — pick the height and the time to the
+apex, then solve for the launch and the gravity — so 5 m in 0.6 s is
+`v₀ = 2h/t = 16.7 m/s` and `g = 2h/t² = 27.8 m/s²`. That gravity is nearly
+three times earth's on purpose: at 9.8 the car is back on the road before a
+driver can read the arc. The step integrates the trapezoid rather than the
+launch value alone, which is exact for a parabola; the plain step overshot the
+apex by `g·t·dt/2` (5.4 m for a 5 m hop). The room owns the hop — it is where
+the hits are decided — so every page sees the same car leave the road and land,
+and `altitude` was already in the row for fliers. A car's altitude is never
+more than the hop's own height: one that arrives from the air starts on the
+road. There is no ramp mesh; the kicker is the control, not a prop.
+
+The slip ramp is a smoothstep rather than a straight line, and past full lock
+the scrub follows a tyre friction curve — an extremum, then an asymptote at 72%
+of the peak — in the shape Unity's `WheelCollider` and Bullet's
+`btRaycastVehicle` use: an extra degree of slide buys less drag than the first
+one did, but no slide is free.
+
+A flier's bank is the coordinated-turn relation, not a tuned number: the room
+reads `tan(bank) = v·ω/g` off the yaw it actually applied this tick and the
+airspeed, and stops at 26° because a 68° bank drawn on a two-pixel aeroplane
+reads as a roll. A taxiing plane barely leans; any full-lock turn at speed sits
+on the ceiling.
 
 ### One street at a time: five minutes, then a winner
 
@@ -174,19 +203,30 @@ street raises Godzilla (`godzilla`) and a New York street raises King Kong
 (`kong`) — read off the route's first point by `bossOfRoute`, because a room is
 handed a route and no city name — and anywhere else keeps the fire bird.
 
-After 20 s of ashes the monster rises out of the road the room is racing on and
-patrols it at 18 m/s. Every 3 s it spits a five-ball fan down the street at
-whoever is nearest: 20 damage, and — the reason it exists — **one point off the
-score of every car it paints**. Put 900 damage into it between you and it comes
-apart; the car that lands the last ball takes 10 points, and it is ashes for the
-next 20 s before it rises again.
+After 20 s of ashes the monster rises out of the road the room is racing on. A
+kaiju or an ape patrols it at 18 m/s and spits a five-ball fan down the street
+every 3 s. The fire bird does not patrol: it climbs out of the tarmac to about
+24 m, circles the nearest car to pick a victim — head sweeping across the
+street, its ring kept inside paintball range — then swoops down to 5–9 m in a
+strafing line and empties a twelve-ball payload aimed at the car under it.
+Every pass is its own: the height it hunts at, the shoulder it comes in over and
+how long it looks around all come from a seed drawn at each rising, so it
+cannot be learned like a timetable. Each ball does 20 damage, and — the reason
+the foe exists — **one point off the score of every car it paints**. Put 900
+damage into it between you and it comes apart, and it is ashes for the next
+20 s before it rises again. Shooting it — or the lake's battleship — pays NO
+points: an antagonist is a thing to survive, not a score to farm. Only what it
+lands on you counts, and that is a point a hit.
 
 It travels as one extra row in `players` (`id: 'phoenix' | 'godzilla' | 'kong'`,
-mode `fly`, health as a percentage) — that is the whole wire contract. It is not
-in `room.players`, takes no input, cannot be joined, and never appears in
-`/room/status`: the lobby lists people. Its balls are ordinary room balls with
-the monster's `shooter` id, so they are drawn, stepped and broken by the same
-code as anyone else's, and a car's ball that reaches its 12 m body breaks on it.
+mode `fly`, a lat/lon, a heading and an altitude, health as a percentage) — that
+is the whole wire contract, and it is why the hunt needs no renderer change: the
+page already places the model at the row's height. It is not in `room.players`,
+takes no input, cannot be joined, and never appears in `/room/status`: the lobby
+lists people. Its balls are ordinary room balls with the monster's `shooter` id,
+so they are drawn, stepped and broken by the same code as anyone else's, and a
+car's ball that reaches its 12 m body — at its height, not just its shadow —
+breaks on it.
 A room with no street, or with nobody in it, keeps its ashes cold.
 
 The page draws each city's monster as its own model
@@ -200,6 +240,99 @@ rising and the falling are announced in the page's own note line, named for the
 monster the street raised. A page that does not know the id still draws the row
 as a flier, which is why the row is the wire and the monster is the drawing.
 
+### The lake's guns
+
+A Tempe street has a second antagonist, and this one does not move: the
+**USS Arizona**, at anchor in the middle of Tempe Town Lake (33.4332, -111.9355,
+heading 275°). The page draws her as a landmark — a 185 m battleship built from
+rings and boxes like every other model here — and the room puts her four triple
+turrets on that hull, because the two must agree about where she is.
+
+She is awake on any street whose route comes within 1.5 km of the berth
+(`arizonaForRoute`), which is every road round the lake. Each turret takes a
+victim of its own — the nearest car in reach that no other turret has claimed —
+swings at 30°/s, and fires when it bears, one shell a turret every 3 s. Her main
+battery reaches **650 m**, and her guns have a 45 m dead zone under them because
+a 14 m barbette cannot depress onto its own bow wave. A shell is an ordinary
+room ball with `shooter: 'arizona'`, so the page draws it with the same code as
+any other paint: it flies the arc the room solved — led for the car's speed and
+course, which at 300 m is tens of metres ahead of the shadow — hits harder than
+the bird (28 damage), and **takes a point** off whoever it paints. Paint on her, meanwhile, is
+absorbed — no splat, no damage, no counter. She cannot be sunk, and neither she
+nor the bird pays a point for being shot: an antagonist is something to survive,
+not a score to farm (`foeWrecks` still counts the kill for the leaderboard).
+
+She is also the one thing on the page that is not still: a 2.4° swing on her
+cable over 52 s and 0.9° of heel over 34 s, both from `ussArizonaMotion`, because
+the two periods must not agree or the ship pulses. She sits 2 m below her
+designed waterline so the boot-topping is in the water, and a plaque names her
+when the camera is over the lake (1.6 km), which is the only warning a driver
+gets that the grey shape out there has her guns in play.
+
+### The police
+
+A room also has **police**, and they are the room's own bodies rather than a
+page decoration: the score they take belongs to the room, so the cruisers that
+take it live where the score does. Two post behind the grid when a street
+starts, and a driver who holds more than the city limit (40 mph here — the room
+has no road class) for a second gets a cruiser dispatched behind them, up to
+four. A cruiser chases at 120 mph, fires a 92 m/s round from inside 38 m, and
+every hit costs **one point** and 12 paint. Paint on a cruiser is absorbed: no
+splat and no point for the shooter, which keeps a police car from becoming a
+score farm.
+
+The page draws a dedicated cruiser model — the saloon body in black-and-white
+livery with a steel push bar and spotlight, under the same strobing roof bar — so
+a police car is no longer a tinted saloon. The page-side patrol still exists in
+solo: it posts cruisers, chases a speeder, fires a visible tracer from inside
+34 m, and every hit takes a point. Solo has no room score, so its score is one
+point per 100 m driven, and the police are what take those points back. Paint on
+a solo cruiser is absorbed just as it is in the room.
+
+### The roof turret
+
+Every car carries an omnidirectional paintball launcher on its roof, and the
+room turns it, not the page. The gun has its own bearing (`turret` on the row,
+sent only while it is off the nose — a barrel on the heading repeats `bearing`
+and the tick has a byte budget) and accepts an `aim` in the input frame: a free
+look turns the barrel, so a car beside you can be painted without turning the
+wheel. `auto` hands it to the room's radar, which scans 140 m, holds one
+contact (kept while it stays valid, reacquired when it wrecks, leaves or rises
+out of the gun's height band), slews the barrel at 240°/s and fires when that
+contact is inside the ball's 38 m reach and an arc can be solved to its height.
+`prefer` chooses what the radar takes when several contacts are on the scope:
+the nearest one, or `foe` — the street's own monster, whenever it is up. The
+turret has three modes — nearest car, the phoenix, manual — cycled by **T**, by
+the chip in the HUD, or by **Y** on a gamepad; manual points the barrel where
+the driver is looking. A shot from either trigger — the page's Space or the
+radar's own — leaves along the barrel, so the ball goes where the gun points and
+not where the wheels are pointed.
+
+The room does not shoot at where a contact IS; it shoots at where it will be.
+Every ball inherits the velocity of the mount that fired it — a car's speed and
+slip, a flier's climb, a walker's stride, the bird's dive — and each shot is
+solved numerically against that velocity and the target's. A crossing car is
+led by its own speed, a fast shooter cancels its own motion instead of throwing
+the shot down the road, and the barrel tracks the predicted intercept rather
+than the current shadow. A solved ball carries the reach and lifetime its flight
+actually needs, so a long lead is not cut short by the car's 38 m budget. A car that never aims its turret keeps the old
+forward gun, which is what every page built before the turret sends.
+
+The windshield cluster carries speed, heading, the barrel's bearing, the
+AUTO/MANUAL state and a scope: the contacts in the car's own frame, the lock
+ringed, the street's foe in its own colour, and the car as a nose-up wedge at
+the centre. It is drawn from the snapshot — the lock is the id the ROOM is
+holding — so the picture cannot disagree with the gun.
+
+Below the scope the **battle assistant** writes the scope's three nearest
+contacts in words: type, clock position, absolute bearing, elevation and range,
+with the room's locked contact first. Room police are contacts too, typed
+**POLICE**, and a cruiser closing inside 90 m at more than 5 mph gets its own
+"Police closing" warning. Paint and points sit on its title line, and a warning
+line turns blue for a new lock, amber for paint, police or traffic, red for
+incoming fire and green for a hit. The same briefing is published to a live
+region for a screen reader, because the glass itself is decorative.
+
 ### Talking to the battle
 
 In a room the page answers questions about the fight by voice. Press **V** (or
@@ -207,6 +340,14 @@ In a room the page answers questions about the fight by voice. Press **V** (or
 "who's near me", "who hit me", "is the monster up" or "players". The answer is
 arithmetic over the room's own snapshot — paint, points, positions and splats —
 so it cannot disagree with the scoreboard, and it costs no model turn.
+
+It also gives **directions to a place on the loaded street**. Ask "directions to
+the nearest hospital", "where is the closest pharmacy", "take me to a coffee
+shop" or by name, "directions to Mercy Hospital". The assistant matches the
+loaded OpenStreetMap places by kind and by name, picks the nearest, and answers
+with the turn from the nose (left, right, straight or around), the clock
+position and the distance. It points at the place; it does not invent a
+routing graph or a list of turns.
 
 Speech stays on the user's machine. A browser records a six-second clip and
 transcribes it with Whisper running in the page (`@huggingface/transformers`,
@@ -218,9 +359,19 @@ restricted to `localService` voices where one exists. The desktop app uses the
 shell's own whisper install and TTS instead, and a battle question said to the
 global "Hey Dorey" assistant is routed into the page.
 
-Alerts are spoken too: being tagged ("Tagged by X. 66 paint left."), being
-wrecked, and the monster rising or falling. **🔇** mutes them, and the choice
-survives a reload. On the hosted page **👂 Wake** opens a hands-free loop: an
+The assistant speaks unprompted as well, and every line is derived from the
+room's own snapshot or the page's own map, never guessed: a new radar lock
+("Phoenix, monster, ten o'clock, twelve degrees up, eighty metres"); a ball
+whose closest approach will pass through the car ("Incoming — three o'clock,
+thirty metres out"); a slower car closing in the nose cone ("Traffic ahead")
+with a brake-or-steer cue; a room police cruiser closing in the mirror; the USS
+Arizona as a **SHIP** contact inside her 650 m gun range; a building or traffic
+collision, with the brake and reverse
+controls named; paint falling
+to the last hit's worth; the monster rising or falling; and encouragement when
+a splat or the foe's health bar credits the driver with a hit. The same warnings
+appear on the glass even when the voice is muted. **🔇** mutes the speech, and
+the choice survives a reload. On the hosted page **👂 Wake** opens a hands-free loop: an
 energy VAD cuts utterances out of the microphone stream and the same in-page
 Whisper hears them, but nothing is answered unless "Hey Dorey" was said (or a
 follow-up came within twenty seconds). It is off by default and stops when the

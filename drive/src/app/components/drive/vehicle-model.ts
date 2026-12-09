@@ -16,7 +16,7 @@
  * owns the GL program, the buffers and the repaint.
  */
 import type { TrafficTone } from '../../services/city-drive.util';
-import type { AircraftMesh, Mat4 } from '../world-view/aircraft-model';
+import type { AircraftMesh, Mat4, MeshShape } from '../world-view/aircraft-model';
 import {
   aircraftModelMatrix,
   beveledAircraftMesh,
@@ -82,29 +82,32 @@ export interface VehicleMesh {
  * one without reads as a sticker pasted over the street.
  *
  * It travels as part of the DETAIL mesh only: beyond `CAR_DETAIL_PIXELS` the
- * patch is a pixel and the simple tier has nothing to ground.
+ * patch is a pixel and the simple tier has nothing to ground. The half-extents
+ * are the caller's, because a monster truck is wider than a saloon and a patch
+ * that stops short of the tyres puts the car back in the air.
  */
-const SHADOW_PARTS = {
-  positions: [-0.42, -0.56, 0.012, 0.42, -0.56, 0.012, 0.42, 0.56, 0.012, -0.42, 0.56, 0.012],
-  normal: [0, 0, 1],
-  colour: [14, 16, 20],
-};
-
-/** The baked saloon plus the blob under it, as one buffer set. */
-function withBlobShadow(baked: VehicleMesh): VehicleMesh {
+function withBlobShadow(baked: VehicleMesh, halfWidth = 0.42, halfLength = 0.56): VehicleMesh {
+  const shadow = [
+    -halfWidth, -halfLength, 0.012,
+    halfWidth, -halfLength, 0.012,
+    halfWidth, halfLength, 0.012,
+    -halfWidth, halfLength, 0.012,
+  ];
+  const shadowNormal = [0, 0, 1];
+  const shadowColour = [14, 16, 20];
   const base = baked.positions.length / 3;
-  const positions = new Float32Array(baked.positions.length + SHADOW_PARTS.positions.length);
+  const positions = new Float32Array(baked.positions.length + shadow.length);
   positions.set(baked.positions, 0);
-  positions.set(SHADOW_PARTS.positions, baked.positions.length);
+  positions.set(shadow, baked.positions.length);
   const normals = new Float32Array(baked.normals.length + 12);
   normals.set(baked.normals, 0);
   for (let corner = 0; corner < 4; corner += 1) {
-    normals.set(SHADOW_PARTS.normal, baked.normals.length + corner * 3);
+    normals.set(shadowNormal, baked.normals.length + corner * 3);
   }
   const colours = new Uint8Array(baked.colours.length + 12);
   colours.set(baked.colours, 0);
   for (let corner = 0; corner < 4; corner += 1) {
-    colours.set(SHADOW_PARTS.colour, baked.colours.length + corner * 3);
+    colours.set(shadowColour, baked.colours.length + corner * 3);
   }
   const indices = new Uint16Array(baked.indices.length + 6);
   indices.set(baked.indices, 0);
@@ -135,6 +138,182 @@ export function vehicleMesh(): VehicleMesh {
     ),
     indices: baked.indices,
   });
+}
+
+/**
+ * The black-and-white a cruiser wears: body dark, doors and roof white.
+ *
+ * `vehicleMesh`'s paint faces are white so a player's colour can tint them. A
+ * police car is the one body that does not want a tint: its livery IS the two
+ * colours, so the palette is baked here and the draw call passes white.
+ */
+function policeLivery(body: VehicleMesh): Uint8Array {
+  const colours = new Uint8Array(body.colours);
+  const vertices = body.positions.length / 3;
+  for (let vertex = 0; vertex < vertices; vertex += 1) {
+    const at = vertex * 3;
+    // Paint only: the bake turned every saturated face white, while glass,
+    // tyres, chrome and the blob shadow kept their own shade.
+    if (colours[at] < 245 || colours[at + 1] < 245 || colours[at + 2] < 245) {
+      continue;
+    }
+    const x = body.positions[at];
+    const y = body.positions[at + 1];
+    const z = body.positions[at + 2];
+    const door = Math.abs(x) > 0.18 && y > -0.26 && y < 0.24 && z > 0.04 && z < 0.4;
+    const roof = z > 0.35 && z < 0.78 && y > -0.3 && y < 0.24;
+    const white = door || roof;
+    colours[at] = white ? 238 : 18;
+    colours[at + 1] = white ? 242 : 24;
+    colours[at + 2] = white ? 248 : 34;
+  }
+  return colours;
+}
+
+/** The push bar and spotlight that say "police" even before the roof bar. */
+const POLICE_TRIM_PARTS: MeshShape[] = [
+  // Steel, not the body's near-black: a black push bar on a black bonnet is
+  // invisible at the distance a cruiser is usually seen (measured 2026-12-08).
+  { shape: 'box', center: [0, -0.535, 0.24], size: [0.54, 0.055, 0.055], rgb: [154, 162, 174] },
+  { shape: 'box', center: [-0.18, -0.51, 0.17], size: [0.04, 0.04, 0.24], rgb: [154, 162, 174] },
+  { shape: 'box', center: [0.18, -0.51, 0.17], size: [0.04, 0.04, 0.24], rgb: [154, 162, 174] },
+  { shape: 'box', center: [-0.26, -0.28, 0.53], size: [0.08, 0.07, 0.07], rgb: [246, 232, 180] },
+];
+
+/**
+ * A cruiser: the saloon body in black-and-white, with a push bar and spotlight.
+ *
+ * It shares the saloon's proportions and wheels because a police car IS a
+ * saloon; what changes is the livery and the fittings. The roof bar stays its
+ * own mesh (`policeLightMesh`) because it has to strobe while this body does
+ * not, and the shadow is already welded to the body by `vehicleMesh`.
+ */
+export function policeMesh(): VehicleMesh {
+  const body = vehicleMesh();
+  const trim = detailedMesh(POLICE_TRIM_PARTS, 0.008);
+  const base = body.positions.length / 3;
+  const positions = new Float32Array(body.positions.length + trim.positions.length);
+  positions.set(body.positions, 0);
+  positions.set(trim.positions, body.positions.length);
+  const normals = new Float32Array(body.normals.length + trim.normals.length);
+  normals.set(body.normals, 0);
+  normals.set(trim.normals, body.normals.length);
+  const paint = policeLivery(body);
+  // `detailedMesh` always writes a palette; the annotation is optional because
+  // the aircraft builder also feeds parts that do not need one.
+  const trimColours = trim.colours ?? new Uint8Array(trim.positions.length);
+  const colours = new Uint8Array(paint.length + trimColours.length);
+  colours.set(paint, 0);
+  colours.set(trimColours, paint.length);
+  const indices = new Uint16Array(body.indices.length + trim.indices.length);
+  indices.set(body.indices, 0);
+  for (let index = 0; index < trim.indices.length; index += 1) {
+    indices[body.indices.length + index] = trim.indices[index] + base;
+  }
+  return { positions, normals, colours, indices };
+}
+
+/**
+ * A monster truck on the road, built from the same vocabulary as the monsters.
+ *
+ * The street's other body, and the reason it exists is proportion: a saloon's
+ * roof reaches a person's chest and its wheels are ankle-high, so the traffic
+ * reads as one repeated silhouette. A monster truck is the opposite of all that
+ * — 1.5 m tyres, a chassis at waist height, a cab above head height with a roll
+ * bar on top — and beside it every saloon is visibly a car rather than "the car
+ * model". The reference for the shape is a monster truck; like the monsters, it
+ * is drawn here in lofts rather than imported, because the models this page can
+ * ship are the ones this repository owns.
+ *
+ * Units are the car's own length (1.0 nose to tail, nose at -y), though it is
+ * DRAWN at `MONSTER_TRUCK_LENGTH_M`. The palette keeps the same contract as the
+ * bake: white body so a paint tints it, dark glass and tyres, warm headlights.
+ */
+function truckWheel(y: number, mirror: boolean): MeshShape {
+  return {
+    shape: 'loft',
+    axis: 'x',
+    // Rounded shoulders rather than a drum: a cylinder's rim catches no light at
+    // all from above, and a monster truck's sidewall is half its silhouette.
+    segments: 16,
+    rings: [
+      { z: 0.225, rx: 0.142, ry: 0.142, cx: y, cy: 0.165 },
+      { z: 0.243, rx: 0.165, ry: 0.165, cx: y, cy: 0.165 },
+      { z: 0.357, rx: 0.165, ry: 0.165, cx: y, cy: 0.165 },
+      { z: 0.375, rx: 0.142, ry: 0.142, cx: y, cy: 0.165 },
+    ],
+    rgb: [30, 32, 36],
+    mirrorX: mirror,
+  };
+}
+
+const TRUCK_PARTS: readonly MeshShape[] = [
+  // Four tyres: 0.33 units tall, which at `MONSTER_TRUCK_LENGTH_M` is 1.8 m of
+  // wheel — the one measurement that makes the rest of the body read as raised.
+  truckWheel(-0.30, false),
+  truckWheel(-0.30, true),
+  truckWheel(0.30, false),
+  truckWheel(0.30, true),
+  { shape: 'box', center: [0, 0.02, 0.34], size: [0.44, 0.8, 0.2], rgb: [255, 255, 255] },
+  { shape: 'box', center: [0, -0.3, 0.42], size: [0.4, 0.24, 0.12], rgb: [255, 255, 255] },
+  { shape: 'box', center: [0, 0.1, 0.55], size: [0.38, 0.32, 0.22], rgb: [255, 255, 255] },
+  { shape: 'box', center: [0, -0.065, 0.56], size: [0.33, 0.02, 0.13], rgb: [82, 98, 118] },
+  { shape: 'box', center: [0.193, 0.08, 0.56], size: [0.02, 0.24, 0.12], rgb: [82, 98, 118] },
+  { shape: 'box', center: [-0.193, 0.08, 0.56], size: [0.02, 0.24, 0.12], rgb: [82, 98, 118] },
+  // Roll cage over the rear of the cab: uprights OUTSIDE the cab's own sides
+  // (0.196 against 0.19) rising from inside the body to a cross tube. A bar
+  // hovering over the roof — the first attempt — is a roof rack, not a cage.
+  { shape: 'box', center: [0, 0.22, 0.72], size: [0.42, 0.05, 0.05], rgb: [62, 66, 72] },
+  { shape: 'box', center: [0.196, 0.22, 0.62], size: [0.04, 0.04, 0.2], rgb: [62, 66, 72] },
+  { shape: 'box', center: [-0.196, 0.22, 0.62], size: [0.04, 0.04, 0.2], rgb: [62, 66, 72] },
+  // Bumper and lamps overlap the panels they sit on: a 2 cm gap is 10 cm at
+  // this scale, and a floating lamp reads as a part that fell off.
+  { shape: 'box', center: [0, -0.435, 0.32], size: [0.46, 0.07, 0.1], rgb: [62, 66, 72] },
+  { shape: 'box', center: [0.13, -0.425, 0.41], size: [0.07, 0.03, 0.05], rgb: [245, 236, 200] },
+  { shape: 'box', center: [-0.13, -0.425, 0.41], size: [0.07, 0.03, 0.05], rgb: [245, 236, 200] },
+  { shape: 'box', center: [0.14, 0.425, 0.34], size: [0.08, 0.03, 0.05], rgb: [190, 55, 55] },
+  { shape: 'box', center: [-0.14, 0.425, 0.34], size: [0.08, 0.03, 0.05], rgb: [190, 55, 55] },
+];
+
+/** The street's second body, with the blob under it. */
+export function monsterTruckMesh(): VehicleMesh {
+  const mesh = detailedMesh(TRUCK_PARTS, 0.006);
+  return withBlobShadow(
+    {
+      positions: mesh.positions,
+      normals: mesh.normals,
+      colours: mesh.colours ?? new Uint8Array(mesh.positions.length),
+      indices: mesh.indices,
+      shade: mesh.shade,
+    },
+    0.5,
+    0.55,
+  );
+}
+
+/**
+ * How long the truck is drawn, in metres.
+ *
+ * Longer than `VEHICLE_LENGTH_M` and not merely because the reference is: its
+ * proportions are the length's, so scaling 4.6 m would make a compact tractor
+ * with the same wheels as a saloon. 5.4 m is a full-size American pickup's
+ * length under a raised body, which is the thing the shape is.
+ */
+export const MONSTER_TRUCK_LENGTH_M = 5.4;
+
+export type TrafficBody = 'saloon' | 'truck';
+
+/**
+ * Which body the nth car on the road wears.
+ *
+ * Every fourth car: often enough that a street of a dozen has three, rare enough
+ * that the traffic still looks like traffic rather than a monster-truck rally.
+ * It is a pure function of the car's index so the choice survives a repaint —
+ * a car that swaps body between frames would be worse than a street of saloons.
+ */
+export function trafficBodyAt(index: number): TrafficBody {
+  const seat = Number.isFinite(index) ? Math.abs(Math.trunc(index)) : 0;
+  return seat % 4 === 3 ? 'truck' : 'saloon';
 }
 
 /**
@@ -420,11 +599,13 @@ const POLICE_LIGHT_PARTS = [
     shape: 'loft' as const,
     axis: 'x' as const,
     segments: 10,
+    // `cy` is height: at 0.405 the old bar was inside the roof (which rises to
+    // 0.51), so the strobe only lit the paint around it. Sit it on the roof.
     rings: [
-      { z: -0.18, rx: 0.05, ry: 0.028, cx: 0.06, cy: 0.405 },
-      { z: -0.15, rx: 0.058, ry: 0.034, cx: 0.06, cy: 0.405 },
-      { z: 0.15, rx: 0.058, ry: 0.034, cx: 0.06, cy: 0.405 },
-      { z: 0.18, rx: 0.05, ry: 0.028, cx: 0.06, cy: 0.405 },
+      { z: -0.2, rx: 0.052, ry: 0.03, cx: 0.03, cy: 0.545 },
+      { z: -0.17, rx: 0.06, ry: 0.036, cx: 0.03, cy: 0.545 },
+      { z: 0.17, rx: 0.06, ry: 0.036, cx: 0.03, cy: 0.545 },
+      { z: 0.2, rx: 0.052, ry: 0.03, cx: 0.03, cy: 0.545 },
     ],
   },
 ];

@@ -1,10 +1,11 @@
 /**
- * The room's foe: a phoenix that rises out of the tarmac, spits a fan of paint
- * down the road, and takes a point from whoever it paints.
+ * The room's foe: a phoenix that rises out of the tarmac, climbs over the
+ * street, circles to pick a victim, swoops on it and empties a payload on it.
  *
- * The interesting failures are the quiet ones — a bird nobody can hit, a ball
- * that hits its own body, a score that goes negative, ashes that never clear —
- * so each of those is a test rather than a tuning note.
+ * The interesting failures are the quiet ones — a bird nobody can hit, a bird
+ * that never comes down, a ball that hits its own body, a score that goes
+ * negative, ashes that never clear — so each of those is a test rather than a
+ * tuning note.
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -14,15 +15,22 @@ import {
   PHOENIX_ALT_M,
   PHOENIX_ASHES_TICKS,
   PHOENIX_BALLS_PER_VOLLEY,
+  PHOENIX_HUNT_ALT_M,
+  PHOENIX_HUNT_ALT_SPREAD_M,
   PHOENIX_ID,
   PHOENIX_MAX_HEALTH,
   PHOENIX_POINT_PENALTY,
   PHOENIX_RISE_AHEAD_M,
   PHOENIX_SHOT_DAMAGE,
+  PHOENIX_STRIKE_ALT_M,
+  PHOENIX_STRIKE_BALLS,
   PHOENIX_VOLLEY_TICKS,
-  PHOENIX_WRECK_POINTS,
   RoomHub,
+  TICK_MS,
   aimPoint,
+  angleDelta,
+  applyInput,
+  bearingTo,
   createRoom,
   distanceM,
   enter,
@@ -61,6 +69,31 @@ function ballOf(room, shooter, lat, lon, altitude = 1.2) {
     bornTick: room.tick,
   });
   return room.nextShot;
+}
+
+/**
+ * Step the room until `done` says so, with the clock moving as a host's does.
+ *
+ * Every car keeps sending an input, the way a page does: without one the room
+ * evicts it after its 15 s grace, and a hunt with no cars left never strikes.
+ */
+function stepUntil(room, done, limit = 900) {
+  for (let step = 0; step < limit; step += 1) {
+    const nowMs = 1_000 + room.tick * TICK_MS;
+    for (const [id, live] of room.players) {
+      applyInput(room, id, { kind: 'input', seq: live.input.seq + 1 }, nowMs);
+    }
+    stepRoom(room, nowMs);
+    if (done(room)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** A ball's heading in degrees clockwise from north. */
+function headingOf(ball) {
+  return ((Math.atan2(ball.east, ball.north) * 180) / Math.PI + 360) % 360;
 }
 
 test('the ashes are cold until the wait is over, then a bird with a health bar', () => {
@@ -111,34 +144,99 @@ test('a road with no street and no players has nothing to rise from', () => {
   assert.equal(room.shots.length, 0);
 });
 
-test('a volley is a fan of the bird’s own balls, spat downward every 3 s', () => {
+test('it climbs out of the road and looks around before it spills any paint', () => {
   const room = createRoom();
   enter(room, { name: 'A', route: routeOf(80) }, 1_000);
   risen(room);
-  const balls = () => room.shots.filter((ball) => ball.shooter === PHOENIX_ID);
-  assert.equal(balls().length, 0, 'it does not spit the instant it rises');
-
-  for (let step = 0; step < PHOENIX_VOLLEY_TICKS - 1; step += 1) {
-    stepRoom(room, 1_000);
-  }
-  assert.equal(balls().length, 0);
-  stepRoom(room, 1_000);
-  const volley = balls();
-  assert.equal(volley.length, PHOENIX_BALLS_PER_VOLLEY);
+  assert.equal(room.phoenix.altitude, PHOENIX_ALT_M, 'it comes up out of the tarmac');
   assert.equal(
-    new Set(volley.map((ball) => Math.atan2(ball.east, ball.north).toFixed(3))).size,
-    PHOENIX_BALLS_PER_VOLLEY,
+    room.shots.filter((ball) => ball.shooter === PHOENIX_ID).length,
+    0,
+    'it does not spit the instant it rises',
+  );
+
+  assert.ok(stepUntil(room, (live) => live.phoenix.phase === 'hunt'), 'it should start hunting');
+  assert.ok(
+    room.phoenix.altitude >= PHOENIX_HUNT_ALT_M - PHOENIX_HUNT_ALT_SPREAD_M - 1,
+    `it climbed to ${room.phoenix.altitude.toFixed(1)} m`,
+  );
+  assert.equal(
+    room.shots.filter((ball) => ball.shooter === PHOENIX_ID).length,
+    0,
+    'it watches the road before it attacks',
+  );
+});
+
+test('the hunt circles the street, its head sweeping across it', () => {
+  const room = createRoom();
+  enter(room, { name: 'A', route: routeOf(80) }, 1_000);
+  risen(room);
+  assert.ok(stepUntil(room, (live) => live.phoenix.phase === 'hunt'));
+
+  const bearings = [];
+  const points = [];
+  for (let step = 0; step < 30; step += 1) {
+    stepRoom(room, 1_000 + room.tick * TICK_MS);
+    bearings.push(room.phoenix.bearing);
+    points.push([room.phoenix.lat, room.phoenix.lon]);
+  }
+  const spread = Math.max(...bearings.map((bearing) => angleDelta(bearings[0], bearing)));
+  assert.ok(spread > 20, `the head swept ${spread.toFixed(0)}° while circling`);
+  const travelled = distanceM(points[0][0], points[0][1], points.at(-1)[0], points.at(-1)[1]);
+  assert.ok(travelled > 20, `it covered ${travelled.toFixed(0)} m of sky`);
+  assert.ok(
+    Math.abs(room.phoenix.altitude - room.phoenix.huntAlt) < 2.5,
+    'it holds its hunting height while it looks',
+  );
+});
+
+test('the swoop comes down on the road and empties a payload on it', () => {
+  const room = createRoom();
+  const entered = enter(room, { name: 'A', route: routeOf(80) }, 1_000);
+  risen(room);
+  assert.ok(stepUntil(room, (live) => live.phoenix.phase === 'strike'), 'it should strike');
+  const payload = room.shots.filter((ball) => ball.shooter === PHOENIX_ID);
+  assert.equal(payload.length, PHOENIX_STRIKE_BALLS, 'the payload is the whole crop');
+  assert.equal(
+    new Set(payload.map((ball) => headingOf(ball).toFixed(3))).size,
+    PHOENIX_STRIKE_BALLS,
     'the fan covers different headings',
   );
-  assert.equal(
-    volley.every((ball) => ball.up < 0),
-    true,
-    'spat at the road, not at the sky',
+  assert.equal(payload.every((ball) => ball.up < 0), true, 'thrown at the road, not the sky');
+  assert.ok(
+    payload.every((ball) => ball.altitude <= PHOENIX_STRIKE_ALT_M + 4),
+    'it came down to the roofs before it fired',
   );
-  assert.equal(
-    volley.every((ball) => ball.altitude <= PHOENIX_ALT_M + 1e-9),
-    true,
+
+  // The middle of the fan is a shot at the car under it, not a lob down the road.
+  const car = room.players.get(entered.id).player;
+  const errors = payload.map((ball) =>
+    angleDelta(headingOf(ball), bearingTo(ball.lat, ball.lon, car.lat, car.lon)),
   );
+  assert.ok(
+    Math.min(...errors) < 3,
+    `the payload is aimed at the victim (closest ${Math.min(...errors).toFixed(1)}°)`,
+  );
+});
+
+test('two passes are two different attacks', () => {
+  const room = createRoom();
+  enter(room, { name: 'A', route: routeOf(80) }, 1_000);
+  risen(room);
+  const passes = [];
+  for (let pass = 0; pass < 2; pass += 1) {
+    assert.ok(stepUntil(room, (live) => live.phoenix.phase === 'strike'), 'a pass should strike');
+    passes.push({
+      huntAlt: room.phoenix.huntAlt,
+      strikeAlt: room.phoenix.strikeAlt,
+      diveOffsetM: room.phoenix.diveOffsetM,
+    });
+    assert.ok(
+      stepUntil(room, (live) => live.phoenix.phase === 'climb' || live.phoenix.phase === 'hunt'),
+      'and then climb away for the next one',
+    );
+  }
+  assert.notDeepEqual(passes[0], passes[1], 'the hunt must not be the same loop twice');
 });
 
 test('being painted by the bird costs exactly one point and hurts less', () => {
@@ -173,7 +271,7 @@ test('the bird cannot take a point from a player who has none', () => {
   assert.equal(live.player.health, 100 - PHOENIX_SHOT_DAMAGE);
 });
 
-test('a car’s paint breaks on the bird, and killing it pays the room’s last shot', () => {
+test('a car’s paint breaks on the bird, and killing it pays nobody', () => {
   const room = createRoom();
   const shooter = enter(room, { name: 'Ace', route: routeOf(30) }, 1_000);
   const live = room.players.get(shooter.id);
@@ -186,7 +284,8 @@ test('a car’s paint breaks on the bird, and killing it pays the room’s last 
   stepRoom(room, 1_000);
   assert.equal(room.phoenix.state, 'ashes');
   assert.equal(room.phoenix.atTick, room.tick);
-  assert.equal(live.player.score, PHOENIX_WRECK_POINTS);
+  // An antagonist is not a bag of points: the kill is counted, not paid.
+  assert.equal(live.player.score, 0, 'a kill on the foe must not score');
   assert.equal(live.foeWrecks, 1, 'a kill on the foe has its own counter');
   assert.equal(live.wrecks, 0, 'wrecking the bird is not wrecking a driver');
   assert.equal(room.shots.length, 0, 'the ball broke on it');
@@ -219,9 +318,11 @@ test('aim assist points a car down the road at the bird', () => {
   room.phoenix.lat = lat;
   room.phoenix.lon = lon;
 
-  const [aimLat, aimLon] = aimPoint(room, entered.id, 0, 33.45, -112.07, 0);
+  room.phoenix.altitude = 20;
+  const [aimLat, aimLon, aimAltitude] = aimPoint(room, entered.id, 0, 33.45, -112.07, 0);
   assert.ok(Math.abs(aimLat - lat) < 1e-9);
   assert.ok(Math.abs(aimLon - lon) < 1e-9);
+  assert.equal(aimAltitude, 20, 'the aim carries the bird’s height, not the street’s');
 
   // Behind the car it is not a target: the cone is still what aims. (Compare
   // METRES — a difference in degrees reads as "no difference" at these scales.)
@@ -231,6 +332,72 @@ test('aim assist points a car down the road at the bird', () => {
     'facing away must not snap to the bird',
   );
   assert.ok(Number.isFinite(awayLon));
+});
+
+test('a ball fired at the bird climbs to it instead of passing underneath', () => {
+  const room = createRoom();
+  const shooter = enter(room, { name: 'Ace', route: routeOf(30) }, 1_000);
+  const live = room.players.get(shooter.id);
+  risen(room);
+  // Hold the bird still and high, climbing: the shot has to find it in the air.
+  room.phoenix.phase = 'climb';
+  room.phoenix.altitude = 18;
+  room.phoenix.huntAlt = 60;
+  room.phoenix.lat = live.player.lat + 25 / 111_320;
+  room.phoenix.lon = live.player.lon;
+
+  applyInput(room, shooter.id, { kind: 'input', fire: true, seq: 1 }, 1_000);
+  stepRoom(room, 1_000);
+  applyInput(room, shooter.id, { kind: 'input', fire: false, seq: 2 }, 1_000);
+  let peak = 0;
+  for (let step = 1; step <= 12; step += 1) {
+    stepRoom(room, 1_000 + step * 50);
+    for (const ball of room.shots) {
+      peak = Math.max(peak, ball.altitude);
+    }
+  }
+  // The old fixed 3° lob never passed ~1.7 m, so the paint that scored flew
+  // UNDER the bird. It has to be a climb, and the hit has to be at its height
+  // (the ball is removed on the hit, so `peak` is the last height it was seen
+  // at, a step before the paint broke).
+  assert.ok(peak > 10, `the ball reached the bird, not the road (peak ${peak.toFixed(2)} m)`);
+  assert.equal(room.phoenix.health, PHOENIX_MAX_HEALTH - HIT_DAMAGE);
+});
+
+test('a ball that flies under the bird does not paint it', () => {
+  const room = createRoom();
+  const shooter = enter(room, { name: 'A', route: routeOf(30) }, 1_000);
+  const live = room.players.get(shooter.id);
+  risen(room);
+  room.phoenix.phase = 'climb';
+  room.phoenix.altitude = 24;
+  room.phoenix.huntAlt = 24;
+  room.phoenix.lat = live.player.lat + 10 / 111_320;
+  room.phoenix.lon = live.player.lon;
+  // A flat ball through the space the bird's shadow covers.
+  ballOf(room, shooter.id, live.player.lat + 10 / 111_320, live.player.lon, 1.2);
+  stepRoom(room, 1_000);
+  assert.equal(room.phoenix.health, PHOENIX_MAX_HEALTH, 'paint in the air is not a hit');
+});
+
+test('a hit on the bird carries the shooter’s credit to the page', () => {
+  const room = createRoom();
+  const shooter = enter(room, { name: 'Ace', route: routeOf(30) }, 1_000);
+  risen(room);
+  room.phoenix.phase = 'climb';
+  room.phoenix.altitude = 20;
+  room.phoenix.huntAlt = 60;
+  const live = room.players.get(shooter.id);
+  room.phoenix.lat = live.player.lat;
+  room.phoenix.lon = live.player.lon;
+  ballOf(room, shooter.id, room.phoenix.lat, room.phoenix.lon, 20);
+  stepRoom(room, 2_000);
+  assert.equal(room.phoenix.health, PHOENIX_MAX_HEALTH - HIT_DAMAGE);
+  assert.equal(
+    phoenixRow(room)?.lastHitBy,
+    shooter.id,
+    'the assistant can credit the hit instead of guessing from the health bar',
+  );
 });
 
 test('the boss is in the room, not in the lobby’s list of people', () => {
@@ -273,4 +440,5 @@ test('a Tokyo street spits Godzilla’s balls, not the bird’s', () => {
   assert.equal(room.boss, 'godzilla');
   const balls = room.shots.filter((ball) => ball.shooter === 'godzilla');
   assert.equal(balls.length, PHOENIX_BALLS_PER_VOLLEY);
+  assert.equal(phoenixRow(room)?.altitude, 0, 'a kaiju walks the road it was raised on');
 });

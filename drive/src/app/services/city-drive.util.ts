@@ -3,6 +3,7 @@ import type {
   ExpressionSpecification,
   FillExtrusionLayerSpecification,
   FilterSpecification,
+  LayerSpecification,
   LightSpecification,
   SkySpecification,
 } from 'maplibre-gl';
@@ -1471,7 +1472,7 @@ export function roadGrainImage(kind: 'asphalt' | 'concrete'): RgbaImage {
  * per kind (see `GREEN_COLOR`), because `fill-pattern` REPLACES a fill's colour
  * and a park, a garden and a verge are not the same green.
  *
- * Water is four PHASES of one ripple field, because a still image is a puddle:
+ * Water is eight PHASES of one ripple field, because a still image is a puddle:
  * the page cycles the ids (see `WATER_PATTERN_MS`). Every wave number is an
  * integer, so each phase tiles across its own edge with no seam.
  */
@@ -1480,11 +1481,185 @@ export const GROUND_TEXTURE = {
   tufts: 'drive-grass-tufts',
   sand: 'drive-sand-field',
   scrub: 'drive-scrub-field',
-  water: ['drive-water-0', 'drive-water-1', 'drive-water-2', 'drive-water-3'] as const,
+  water: [
+    'drive-water-0',
+    'drive-water-1',
+    'drive-water-2',
+    'drive-water-3',
+    'drive-water-4',
+    'drive-water-5',
+    'drive-water-6',
+    'drive-water-7',
+  ] as const,
 } as const;
 
-/** How long one ripple phase is held: water, not a stroboscope. */
-export const WATER_PATTERN_MS = 620;
+/**
+ * How long one ripple phase is held: water, not a stroboscope.
+ *
+ * Eight frames and a shorter hold, because four frames at a quarter of a wave
+ * each was a jump cut: a ripple has to move by a fraction of its own length
+ * between frames for the eye to read it as travelling, and the heaviest train
+ * here moves one eighth of a wave per frame. The whole field cycles in about
+ * three seconds.
+ */
+export const WATER_PATTERN_MS = 380;
+
+/**
+ * The shoreline: where the water meets the bank.
+ *
+ * A fill pattern stops dead at the polygon edge, which is what a lake looks
+ * like in a diagram and never in a photograph — a bank is the one place water
+ * is always brightest, because the ripple breaks against it and the shallow
+ * ground shows through. Three `line` layers on the water source-layer draw the
+ * SAME outline the fill is clipped to: a wide, soft wash, a breaker band that
+ * only shows at the top of the breath, and the narrow foam line. They are
+ * named here because the page and `applyTimeOfDay` both have to find them, and
+ * the palette is per hour like every other ground tile.
+ *
+ * The widths are a SCREEN distance, like every fill pattern in this style, so
+ * they are interposed by zoom rather than by metre: a bank seen across a lake
+ * has to be a few pixels wide or it is not there at all. `shoreLineLayers`
+ * builds the pair, which is also what lets the paint be pinned without WebGL.
+ */
+export const SHORE = {
+  washLayer: 'drive-shore-wash',
+  breakerLayer: 'drive-shore-breaker',
+  foamLayer: 'drive-shore-foam',
+  source: 'openmaptiles',
+  sourceLayer: 'water',
+  washDay: '#c7e4ec',
+  washNight: '#203d4b',
+  breakerDay: '#d8ecf2',
+  breakerNight: '#557a8c',
+  foamDay: '#eef7f8',
+  foamNight: '#6d93a4',
+} as const;
+
+/**
+ * Where the ripple is in its cycle, 0..1, wrapping at any phase.
+ *
+ * One breath per eight-phase cycle: the shoreline is the water's own edge, so
+ * it has to move with the swell instead of being a border drawn once.
+ */
+function shoreBeat(phase: number): number {
+  const count = GROUND_TEXTURE.water.length;
+  const wrapped = ((phase % count) + count) % count;
+  return 0.5 + 0.5 * Math.sin((wrapped / count) * Math.PI * 2);
+}
+
+/**
+ * How hard the foam is breaking on a given phase, 0..1.
+ *
+ * The peak is deliberately high enough to read across a lake: a 2 px line at
+ * 40 % over dark water disappears at a hundred metres, which is exactly where
+ * a shoreline is most often seen. Night is quieter as well as darker — foam on
+ * a night canal is grey, and a bright rim would read as a lit kerb.
+ */
+export function shoreFoamOpacity(phase: number, night = false): number {
+  const beat = shoreBeat(phase);
+  return night ? 0.24 + beat * 0.16 : 0.34 + beat * 0.22;
+}
+
+/**
+ * How much of the wash is showing on a given phase, 0..1.
+ *
+ * The counter-beat to the foam: as a crest breaks, the pale band behind it
+ * recedes, so the shoreline is one moving edge rather than two fixed lines.
+ * That is also what keeps the widened bank from reading as a painted outline.
+ */
+export function shoreWashOpacity(phase: number, night = false): number {
+  const beat = shoreBeat(phase);
+  return night ? 0.19 - beat * 0.07 : 0.27 - beat * 0.09;
+}
+
+/**
+ * How much of a SECOND breaker is showing, 0..1.
+ *
+ * A breaking wave is an EVENT, not a steady rim: this is zero for most of the
+ * cycle and only rises over the top quarter of the breath, so the bank gets a
+ * second, softer band on the phases where the foam is at its peak. One more
+ * line at a different width is enough — the shape a wave leaves on a bank is a
+ * band behind the band, not a second kind of foam.
+ */
+export function shoreBreakerStrength(phase: number): number {
+  return Math.max(0, shoreBeat(phase) - 0.75) / 0.25;
+}
+
+/** How much of the breaker is showing: strength by day, quieter at night. */
+export function shoreBreakerOpacity(phase: number, night = false): number {
+  return shoreBreakerStrength(phase) * (night ? 0.12 : 0.18);
+}
+
+/**
+ * The breaker's line width for a phase, as the zoom expression the map wants.
+ *
+ * A breaking wave SPREADS as it brightens, so this is the same three zoom
+ * stops stretched by up to 30 % at the peak. It stays an expression rather
+ * than a number, so the bank still widens with zoom; `startWater` swaps it
+ * with the phase the same way it swaps the opacity.
+ */
+export function shoreBreakerWidth(phase: number): ExpressionSpecification {
+  const stretch = 1 + 0.3 * shoreBreakerStrength(phase);
+  const stop = (width: number): number => Math.round(width * stretch * 10) / 10;
+  return ['interpolate', ['linear'], ['zoom'], 13, stop(4.5), 16, stop(3.5), 19, stop(6)];
+}
+
+/**
+ * The three layers that draw a bank, for one hour and one ripple phase.
+ *
+ * Pure, so the paint can be pinned without a map: the foam is the narrow line,
+ * the wash the wide blurred one under it, and both are on the `water`
+ * source-layer so they follow the same rings the fill is clipped to. A line
+ * layer on polygon geometry strokes EVERY ring — MapLibre's line bucket loops
+ * over the feature's rings — so a lake's islands get the same foam as the bank
+ * around them: an island is an interior ring (a hole) when the tile keeps it
+ * that way, and otherwise the outer ring of the water wrapped around it. That
+ * is why this needs no second set of geometry, and why none of the three may
+ * carry a `filter`.
+ */
+export function shoreLineLayers(night: boolean, phase: number): LayerSpecification[] {
+  return [
+    {
+      id: SHORE.washLayer,
+      type: 'line',
+      source: SHORE.source,
+      'source-layer': SHORE.sourceLayer,
+      minzoom: 13,
+      paint: {
+        'line-color': night ? SHORE.washNight : SHORE.washDay,
+        'line-width': ['interpolate', ['linear'], ['zoom'], 13, 7, 16, 5, 19, 11],
+        'line-opacity': shoreWashOpacity(phase, night),
+        'line-blur': 3,
+      },
+    },
+    {
+      id: SHORE.breakerLayer,
+      type: 'line',
+      source: SHORE.source,
+      'source-layer': SHORE.sourceLayer,
+      minzoom: 13,
+      paint: {
+        'line-color': night ? SHORE.breakerNight : SHORE.breakerDay,
+        'line-width': shoreBreakerWidth(phase),
+        'line-opacity': shoreBreakerOpacity(phase, night),
+        'line-blur': 1.2,
+      },
+    },
+    {
+      id: SHORE.foamLayer,
+      type: 'line',
+      source: SHORE.source,
+      'source-layer': SHORE.sourceLayer,
+      minzoom: 13,
+      paint: {
+        'line-color': night ? SHORE.foamNight : SHORE.foamDay,
+        'line-width': ['interpolate', ['linear'], ['zoom'], 13, 2.4, 16, 2, 19, 3.2],
+        'line-opacity': shoreFoamOpacity(phase, night),
+        'line-blur': 0.5,
+      },
+    },
+  ];
+}
 
 type GroundRgb = readonly [number, number, number];
 
@@ -1512,13 +1687,14 @@ function groundBlend(from: GroundRgb, to: GroundRgb, t: number): GroundRgb {
 /**
  * Smoothly interpolated value noise on a lattice that WRAPS.
  *
- * The wrap is the point: a lattice of `cells` nodes over a 64 px tile that
- * wrapped at 64 instead of at `cells` would leave a visible line down every
+ * The wrap is the point: a lattice of `cells` nodes over a tile that wrapped
+ * at the tile edge instead of at `cells` would leave a visible line down every
  * tile edge, and a park is hundreds of tiles wide. Every caller passes a
- * divisor of 64, so the pattern is seamless in both directions.
+ * divisor of the tile, so the pattern is seamless in both directions. `span`
+ * is the tile's width: 64 everywhere but the world sea, whose tile is larger.
  */
-function groundNoise(x: number, y: number, cells: number, seed: number): number {
-  const scale = cells / 64;
+function groundNoise(x: number, y: number, cells: number, seed: number, span = 64): number {
+  const scale = cells / span;
   const sx = x * scale;
   const sy = y * scale;
   const x0 = Math.floor(sx);
@@ -1827,10 +2003,13 @@ export function sunFromLook(look: TimeOfDayLook): WaterSun {
 /**
  * One phase of a rippled water surface, as a tile that wraps.
  *
- * Three interfering wave trains at different angles give the interference a
+ * Five interfering wave trains at different angles give the interference a
  * surface has, and every wave number is an INTEGER so `sin(2π·k·x/64)` at
  * x = 64 equals its value at 0 — the tile meets itself exactly, and so does the
- * slope the glitter is computed from.
+ * slope the glitter is computed from. The two lightest trains are CHOP: a
+ * street-level view is a few metres of water, and swells alone leave nothing in
+ * it finer than a fifth of the tile, which is what makes a flat blue read as a
+ * blue floor.
  *
  * The glitter is a SPECULAR of the sun on those slopes, not noise: a facet
  * catches the light only where it faces the sun, so the angle decides WHERE the
@@ -1854,21 +2033,32 @@ export function waterPatternImage(phase = 0, night = false, sun: WaterSun = DEFA
     groundColor(sun.color, [255, 255, 255]),
     0.72,
   );
+  // The sky the water is under, on the ripples turned AWAY from the sun: at
+  // dusk a canal is gold on its shaded facets and not blue, because a shaded
+  // facet is a mirror of the sky and not a darker piece of water.
+  const sky = groundBlend(mid, foam, night ? 0.14 : 0.3);
   const TAU = Math.PI * 2;
   // [x wave number, y wave number, drift, weight], heaviest first.
   const trains: readonly (readonly [number, number, number, number])[] = [
-    [3, 2, 1, 0.5],
-    [2, -3, 1.7, 0.3],
-    [5, 4, 2.3, 0.2],
+    [2, 1, 1, 0.34],
+    [1, -3, 1.4, 0.24],
+    [5, -2, 1.8, 0.18],
+    [-3, 4, 2.1, 0.14],
+    [4, 9, 2.6, 0.1],
   ];
   const phaseAt = (x0: number, y0: number, train: readonly [number, number, number, number]): number =>
     ((train[0] * x0 + train[1] * y0) / size) * TAU + angle * train[2];
+  const perPixel = TAU / size;
   // The steepest slope any facet reaches, so `facing` can be read as -1..1.
   const maxSlope = trains.reduce((total, train) => {
-    const steepest = Math.max(Math.abs(train[0]), Math.abs(train[1]));
-    return total + train[3] * steepest * (TAU / size);
+    return total + train[3] * Math.hypot(train[0], train[1]) * perPixel;
   }, 0);
-  const altitude = groundClamp(sun.altitudeDeg / 90);
+  // The sharpest crest the field reaches, in the same units: a crest is where
+  // the surface is bent tightest, so each train adds `weight·k²`.
+  const maxCrest = trains.reduce((total, train) => {
+    return total + train[3] * (train[0] * train[0] + train[1] * train[1]) * perPixel * perPixel;
+  }, 0);
+  const alt = groundClamp(sun.altitudeDeg / 90);
   // How steeply a facet must face the sun to catch it: the steepest 40 % of
   // the facets, whatever the hour. The ALTITUDE decides how bright the glare
   // is and the light's own colour what it is made of, which is what separates
@@ -1877,7 +2067,7 @@ export function waterPatternImage(phase = 0, night = false, sun: WaterSun = DEFA
   // FRESNEL, not a dimmer: water reflects almost everything at a grazing
   // angle, so the setting sun makes the BRIGHTEST glare of the day and a high
   // one puts a few hard points on the ripples.
-  const brightness = Math.min(0.9, (night ? 0.55 : 1) * (0.55 + (1 - altitude) * 0.55));
+  const brightness = Math.min(0.9, (night ? 0.55 : 1) * (0.55 + (1 - alt) * 0.55));
   const azimuth = (sun.azimuthDeg * Math.PI) / 180;
   // `y` grows SOUTH in a tile, so north is -y: the sun's horizontal direction.
   const sunX = Math.sin(azimuth);
@@ -1887,16 +2077,20 @@ export function waterPatternImage(phase = 0, night = false, sun: WaterSun = DEFA
   // with no sparkle and a steep one washed white.
   const levels = new Float32Array(size * size);
   const facings = new Float32Array(size * size);
+  const crests = new Float32Array(size * size);
   let steepest = 0;
   for (let y0 = 0; y0 < size; y0 += 1) {
     for (let x0 = 0; x0 < size; x0 += 1) {
       let ripple = 0;
       let slopeX = 0;
       let slopeY = 0;
+      let bend = 0;
       for (const train of trains) {
         const here = phaseAt(x0, y0, train);
-        ripple += train[3] * Math.sin(here);
-        const slope = train[3] * Math.cos(here) * (TAU / size);
+        const wave = Math.sin(here);
+        ripple += train[3] * wave;
+        bend += train[3] * wave * (train[0] * train[0] + train[1] * train[1]) * perPixel * perPixel;
+        const slope = train[3] * Math.cos(here) * perPixel;
         slopeX += slope * train[0];
         slopeY += slope * train[1];
       }
@@ -1904,6 +2098,12 @@ export function waterPatternImage(phase = 0, night = false, sun: WaterSun = DEFA
       levels[at] = groundClamp((ripple + 1) / 2);
       const facing = (slopeX * sunX + slopeY * sunY) / maxSlope;
       facings[at] = facing;
+      // How tight a crest this pixel is on, 0 (a trough or a flat) to 1 (the
+      // sharpest ridge the field can make): the negative Laplacian of the
+      // surface, which is the same quantity a Jacobian foam test reads. It is
+      // NOT the height — a swell one pixel tall and a hundred metres wide is
+      // steep and never breaks.
+      crests[at] = maxCrest > 0 ? groundClamp(bend / maxCrest) : 0;
       if (facing > steepest) {
         steepest = facing;
       }
@@ -1916,12 +2116,26 @@ export function waterPatternImage(phase = 0, night = false, sun: WaterSun = DEFA
       const at0 = y0 * size + x0;
       const level = levels[at0] ?? 0;
       const facing = facings[at0] ?? 0;
+      const bent = crests[at0] ?? 0;
       let colour = groundBlend(deep, mid, level);
       if (level > 0.56) {
         colour = groundBlend(colour, crest, ((level - 0.56) / 0.44) * 0.9);
       }
-      // The sunlit side of every ripple, before the hard points on it.
+      // The sunlit side of every ripple, before the hard points on it — and the
+      // sky on the side turned away, which is a reflection, not a shadow. A
+      // RIDGE is lit along its whole length (`bent`), which is what a wave
+      // looks like from above: not a dot at its peak but a pale line.
+      colour = groundBlend(colour, crest, groundClamp(bent) * 0.22);
       colour = groundBlend(colour, crest, groundClamp(facing) * 0.16);
+      colour = groundBlend(colour, sky, groundClamp(-facing) * 0.18);
+      // A WHITECAP: a crest high enough and bent tight enough to break. The
+      // wrapping noise is what makes it a patch rather than a line along the
+      // whole ridge, which is the one thing foam in real water never is.
+      if (bent > 0.52 && level > 0.5) {
+        const breaking = groundClamp((bent - 0.52) / 0.48);
+        const patch = 0.35 + 0.65 * groundNoise(x0, y0, 16, 73);
+        colour = groundBlend(colour, foam, breaking * patch * (night ? 0.35 : 0.5));
+      }
       if (facing > threshold) {
         // A facet that catches the sun: full glare on the steepest one, and a
         // falloff over the band below it.
@@ -1937,6 +2151,147 @@ export function waterPatternImage(phase = 0, night = false, sun: WaterSun = DEFA
     }
   }
   return { width: size, height: size, data };
+}
+
+/**
+ * The whole world's sea: the same water at `WORLD_ZOOM`, where a street ripple
+ * would be a shimmer of noise.
+ *
+ * The street tile earns its detail from five trains including one at nine wave
+ * numbers, because at z16 a tile is a few metres of canal. At z1.4 the same
+ * tile is thousands of kilometres across and repeats every 64 screen pixels,
+ * so that detail weaves into cloth. This is the other end of the spectrum: a
+ * tile four times as wide, so its repeat is four times as far apart and has
+ * room for a whole swell between the repeats, with a low contrast palette and
+ * no whitecaps or specular points at all — at this
+ * scale a crest is a band of lighter water, not a glint. It carries the sea
+ * through the far AND middle zooms, where open water is still a whole bay on
+ * screen, then FADES OUT rather than vanishing on a threshold: an abrupt swap
+ * would pop a whole ocean from one texture to another under the camera while
+ * the page is flying in. Below `fadeFrom` the calm sea is what you see; above
+ * `fadeTo` the street tile is the only water left, and `maxzoom` is the hard
+ * ceiling above that. The ramp starts LATE — the calm sea is fully opaque
+ * through z10, where open water is still a whole bay on screen, because a
+ * 75 % calm sea over a 25 % street tile still showed the street's 64 px
+ * diamonds through it. It ends before the city view begins (z13), so the calm
+ * tile can never cover a street's own water.
+ */
+export const WORLD_WATER = {
+  layer: 'drive-world-water',
+  image: 'drive-water-world',
+  source: 'openmaptiles',
+  sourceLayer: 'water',
+  fadeFrom: 10.8,
+  fadeTo: 11.9,
+  maxzoom: 12,
+} as const;
+
+/**
+ * The calm sea's tile size, in pixels: four street tiles across.
+ *
+ * The street tile is 64 px and repeats every 64 screen pixels, which is what
+ * wove into cloth across a bay. A 256 px tile repeats four times as far apart,
+ * so the same low-contrast sea has room for wavelengths from a whole swell
+ * down to a few pixels of texture without meeting itself on screen. One 256 KB
+ * upload is the whole cost.
+ */
+export const WORLD_WATER_TILE = 256;
+
+/**
+ * One phase-less tile of the world's sea: broad, calm, and seamless.
+ *
+ * The mistake a bigger tile alone makes is that a field of sine bands is a
+ * LATTICE: four times the period just makes four bigger diamonds, which the eye
+ * finds at mid zoom more easily than the old fine weave. So the level here is
+ * mostly wrapping value noise at four scales — irregular patches of light and
+ * dark, with no straight bands to line up — and the swell trains that remain
+ * are domain-warped by the sea's own slow currents. Nothing is left that lines
+ * up with the copy next door, and every input wraps at the tile's edge.
+ */
+export function worldWaterImage(night = false): RgbaImage {
+  const size = WORLD_WATER_TILE;
+  const data = new Uint8ClampedArray(size * size * 4);
+  const deep: GroundRgb = night ? [10, 26, 36] : [28, 62, 78];
+  const mid: GroundRgb = night ? [16, 38, 50] : [46, 90, 108];
+  const pale: GroundRgb = night ? [30, 54, 66] : [104, 146, 160];
+  const TAU = Math.PI * 2;
+  // [x wave number, y wave number, weight]. Lower weights than the street's,
+  // because these are the texture ON the noise rather than the shape of the
+  // sea; the wavelengths run from 71 px down to 16 px.
+  const trains: readonly (readonly [number, number, number])[] = [
+    [3, 2, 0.22],
+    [4, -1, 0.2],
+    [2, -5, 0.18],
+    [6, 5, 0.14],
+    [9, -7, 0.12],
+    [13, 10, 0.08],
+  ];
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      // A slow current bends the swell by up to 22 px. The noise wraps, so the
+      // warp is continuous across the tile edge and the sea still meets itself.
+      const warpX = (groundNoise(x, y, 3, 907, size) - 0.5) * 44;
+      const warpY = (groundNoise(x, y, 5, 613, size) - 0.5) * 44;
+      const wx = x + warpX;
+      const wy = y + warpY;
+      let swell = 0;
+      for (const train of trains) {
+        swell += train[2] * Math.sin(((train[0] * wx + train[1] * wy) / size) * TAU);
+      }
+      // The sea's LEVEL is the noise: coarse patches of wind and cloud, a
+      // medium mottle, and a fine grain, so there is no band to repeat. The
+      // lattice sizes are NOT divisors of 64: 4, 8, 16 and 32 would each meet
+      // themselves every 64 px, which made the whole 256 px tile 64-periodic
+      // again — the street tile's old period, hidden in organic paint.
+      const patch =
+        0.34 * groundNoise(x, y, 3, 211, size) +
+        0.24 * groundNoise(x, y, 5, 733, size) +
+        0.16 * groundNoise(x, y, 9, 389, size) +
+        0.1 * groundNoise(x, y, 17, 541, size);
+      const level = groundClamp(0.42 * ((swell + 1) / 2) + 0.58 * patch);
+      let colour = groundBlend(deep, mid, level);
+      if (level > 0.62) {
+        colour = groundBlend(colour, pale, ((level - 0.62) / 0.38) * 0.4);
+      }
+      const at = (y * size + x) * 4;
+      data[at] = colour[0];
+      data[at + 1] = colour[1];
+      data[at + 2] = colour[2];
+      data[at + 3] = 255;
+    }
+  }
+  return { width: size, height: size, data };
+}
+
+/**
+ * The globe sea as a layer: the calm tile, crossfaded out by zoom.
+ *
+ * `fill-opacity` is a zoom expression because the handover is a RAMP, not a
+ * switch — the street tile is already painted underneath, so the ocean is one
+ * image at 1 and the other at 0 with the two mixed in between. The layer stops
+ * at `maxzoom`, which is above the ramp's end, so it is invisible before it is
+ * gone and the street pattern is what a near wave is painted with.
+ */
+export function worldWaterLayer(): LayerSpecification {
+  return {
+    id: WORLD_WATER.layer,
+    type: 'fill',
+    source: WORLD_WATER.source,
+    'source-layer': WORLD_WATER.sourceLayer,
+    maxzoom: WORLD_WATER.maxzoom,
+    paint: {
+      'fill-pattern': WORLD_WATER.image,
+      'fill-opacity': [
+        'interpolate',
+        ['linear'],
+        ['zoom'],
+        WORLD_WATER.fadeFrom,
+        1,
+        WORLD_WATER.fadeTo,
+        0,
+      ],
+    },
+  };
 }
 
 /**
@@ -1984,8 +2339,9 @@ export function ballPassesProp(
  * pictures, not a kerb line, so these strips are a pavement laid `innerM` off
  * the centre of the carriageway — an approximation this page owns rather than a
  * surveyed footway. It is raised `heightM` because a kerb you can see is the
- * whole reason a street reads at street level, and each segment overlaps its
- * neighbours by `extendM` so a junction is a corner rather than a gap.
+ * whole reason a street reads at street level, and it is MITRED at a junction
+ * (`mitredBand`) so two strips meet on the corner's bisector — an overlap, which
+ * is what this had, is a pavement laid across the building on the inside.
  */
 export const SIDEWALK = {
   /** The pavement's inner edge, off the centre line — clear of a lane. */
@@ -1993,60 +2349,147 @@ export const SIDEWALK = {
   widthM: 1.7,
   /** Above the carriageway: a kerb, not a wall. */
   heightM: 0.18,
-  /** Overlap at a junction, so two strips meet instead of leaving a gap. */
-  extendM: 0.6,
   color: '#a9a6a0',
   maxStrips: 1200,
 } as const;
+
+/**
+ * How far a corner's miter may reach, in multiples of the band's own offset.
+ *
+ * A hairpin in the data — a sequence that doubles back, which a u-turn at a
+ * junction produces — has a bisector that runs to infinity, and without a cap
+ * one such corner would throw a spike of road a hundred metres down the street.
+ */
+const MITER_LIMIT = 2.5;
+
+/**
+ * A band along the route, offset `from` and `to` metres either side, mitred at
+ * every vertex.
+ *
+ * A route is a series of pictures, so a corner in it is a corner in the street.
+ * A band built as one rectangle PER SEGMENT ends square at both ends, and two
+ * square ends meeting at an angle leave a fan of surface spread across the
+ * inside of the corner: measured on the bench 2026-12-08, that fan laid the
+ * carriageway (and the pavement beside it) straight over the building on the
+ * inside of a junction, which is what "buildings in the middle of the road"
+ * looked like. Offsetting per VERTEX instead makes every edge the true parallel
+ * line, so the quads either side of a corner meet on the bisector and nothing is
+ * laid beyond the street.
+ */
+function mitredBand(
+  route: readonly { lat: number; lon: number }[],
+  from: number,
+  to: number,
+  limit: number,
+  properties: (index: number) => Record<string, string | number>,
+): Feature<Polygon>[] {
+  const features: Feature<Polygon>[] = [];
+  // A sequence can repeat a point, or step a few centimetres, and the direction
+  // between two of those is noise: its normal points anywhere, and a miter built
+  // on two such normals is thrown out to the limit — measured on the bench
+  // 2026-12-08, a 9.2 m street drew 13.8 m wide at one of them. Points closer
+  // than half a metre are one point.
+  const points: { lat: number; lon: number }[] = [];
+  for (const point of route) {
+    if (!Number.isFinite(point.lat) || !Number.isFinite(point.lon)) {
+      continue;
+    }
+    const last = points[points.length - 1];
+    if (last && haversineMetres(last.lat, last.lon, point.lat, point.lon) < 0.5) {
+      continue;
+    }
+    points.push(point);
+  }
+  if (points.length < 2) {
+    return features;
+  }
+  const cosLat = Math.max(0.01, Math.cos(toRadians(points[0].lat)));
+  const east = (lon: number) => lon * CITY.metresPerDegree * cosLat;
+  const north = (lat: number) => lat * CITY.metresPerDegree;
+  const count = points.length;
+  // One unit normal per SEGMENT, pointing to the left of the way it runs.
+  const normals: Array<{ x: number; y: number } | null> = [];
+  for (let index = 0; index < count - 1; index += 1) {
+    const a = points[index];
+    const b = points[index + 1];
+    const dx = east(b.lon) - east(a.lon);
+    const dy = north(b.lat) - north(a.lat);
+    const length = Math.hypot(dx, dy);
+    normals.push(length > 0.01 ? { x: -dy / length, y: dx / length } : null);
+  }
+  const offsetAt = (offset: number) =>
+    points.map((point, index) => {
+      const before = index > 0 ? normals[index - 1] : null;
+      const after = index < count - 1 ? normals[index] : null;
+      let nx = 0;
+      let ny = 0;
+      if (before && after) {
+        // (n1 + n2) / (1 + n1·n2) is the standard miter: unit length 1/cos(θ/2).
+        const denominator = 1 + (before.x * after.x + before.y * after.y);
+        if (denominator > 0.15) {
+          nx = (before.x + after.x) / denominator;
+          ny = (before.y + after.y) / denominator;
+        } else {
+          nx = after.x;
+          ny = after.y;
+        }
+      } else {
+        const end = after ?? before;
+        nx = end?.x ?? 0;
+        ny = end?.y ?? 0;
+      }
+      const length = Math.hypot(nx, ny);
+      if (length > limit) {
+        nx *= limit / length;
+        ny *= limit / length;
+      }
+      return {
+        lat: point.lat + (ny * offset) / CITY.metresPerDegree,
+        lon: point.lon + (nx * offset) / (CITY.metresPerDegree * cosLat),
+      };
+    });
+  const fromPoints = offsetAt(from);
+  const toPoints = offsetAt(to);
+  for (let index = 0; index < count - 1; index += 1) {
+    if (!normals[index]) {
+      continue;
+    }
+    const corners = [fromPoints[index], fromPoints[index + 1], toPoints[index + 1], toPoints[index]];
+    if (!corners.every((corner) => Number.isFinite(corner.lat) && Number.isFinite(corner.lon))) {
+      continue;
+    }
+    const ring: [number, number][] = corners.map((corner) => [corner.lon, corner.lat]);
+    ring.push(ring[0]);
+    features.push({
+      type: 'Feature',
+      properties: properties(index),
+      geometry: { type: 'Polygon', coordinates: [ring] },
+    });
+  }
+  return features;
+}
 
 export function sidewalkCollection(
   route: readonly { lat: number; lon: number }[],
 ): FeatureCollection<Polygon> {
   const features: Feature<Polygon>[] = [];
-  if (route.length < 2) {
-    return { type: 'FeatureCollection', features };
-  }
-  for (let index = 0; index < route.length - 1; index += 1) {
-    const from = route[index];
-    const to = route[index + 1];
-    if (!from || !to) {
-      continue;
-    }
-    if (![from.lat, from.lon, to.lat, to.lon].every((value) => Number.isFinite(value))) {
-      continue;
-    }
-    const span = haversineMetres(from.lat, from.lon, to.lat, to.lon);
-    if (!(span > 0.5)) {
-      continue;
-    }
-    const bearing = bearingBetween(from.lat, from.lon, to.lat, to.lon);
-    const start = offsetPoint(from.lat, from.lon, -SIDEWALK.extendM, bearing);
-    const end = offsetPoint(from.lat, from.lon, span + SIDEWALK.extendM, bearing);
-    for (const side of [-1, 1] as const) {
+  for (const side of [-1, 1] as const) {
+    // Mitred like the carriageway, for the same reason: a square-ended strip at
+    // a junction is a pavement laid across the building on the corner.
+    const inner = side * SIDEWALK.innerM;
+    const outer = side * (SIDEWALK.innerM + SIDEWALK.widthM);
+    const strip = mitredBand(route, inner, outer, MITER_LIMIT, (index) => ({
+      id: `walk-${index}-${side > 0 ? 'right' : 'left'}`,
+      side: side > 0 ? 'right' : 'left',
+      height: SIDEWALK.heightM,
+      base: 0,
+      color: SIDEWALK.color,
+    }));
+    for (const feature of strip) {
       if (features.length >= SIDEWALK.maxStrips) {
-        return { type: 'FeatureCollection', features };
+        break;
       }
-      const inner = side * SIDEWALK.innerM;
-      const outer = side * (SIDEWALK.innerM + SIDEWALK.widthM);
-      const corners = [
-        offsetPoint(start.lat, start.lon, inner, bearing + 90),
-        offsetPoint(start.lat, start.lon, outer, bearing + 90),
-        offsetPoint(end.lat, end.lon, outer, bearing + 90),
-        offsetPoint(end.lat, end.lon, inner, bearing + 90),
-      ];
-      const ring: [number, number][] = corners.map((corner) => [corner.lon, corner.lat]);
-      ring.push(ring[0]);
-      features.push({
-        type: 'Feature',
-        properties: {
-          id: `walk-${index}-${side > 0 ? 'right' : 'left'}`,
-          side: side > 0 ? 'right' : 'left',
-          height: SIDEWALK.heightM,
-          base: 0,
-          color: SIDEWALK.color,
-        },
-        geometry: { type: 'Polygon', coordinates: [ring] },
-      });
+      features.push(feature);
     }
   }
   return { type: 'FeatureCollection', features };
@@ -2077,46 +2520,15 @@ export function carriagewayCollection(
   route: readonly { lat: number; lon: number }[],
   kind: RoadKind = 'asphalt',
 ): FeatureCollection<Polygon> {
-  const features: Feature<Polygon>[] = [];
-  if (route.length < 2) {
-    return { type: 'FeatureCollection', features };
-  }
   const color = ROAD_SURFACE[kind].color;
-  for (let index = 0; index < route.length - 1; index += 1) {
-    if (features.length >= CARRIAGEWAY.maxSegments) {
-      break;
-    }
-    const from = route[index];
-    const to = route[index + 1];
-    if (!from || !to) {
-      continue;
-    }
-    if (![from.lat, from.lon, to.lat, to.lon].every((value) => Number.isFinite(value))) {
-      continue;
-    }
-    const span = haversineMetres(from.lat, from.lon, to.lat, to.lon);
-    if (!(span > 0.5)) {
-      continue;
-    }
-    const bearing = bearingBetween(from.lat, from.lon, to.lat, to.lon);
-    const start = offsetPoint(from.lat, from.lon, -SIDEWALK.extendM, bearing);
-    const end = offsetPoint(from.lat, from.lon, span + SIDEWALK.extendM, bearing);
-    const right = CARRIAGEWAY.halfWidthM;
-    const corners = [
-      offsetPoint(start.lat, start.lon, -right, bearing + 90),
-      offsetPoint(start.lat, start.lon, right, bearing + 90),
-      offsetPoint(end.lat, end.lon, right, bearing + 90),
-      offsetPoint(end.lat, end.lon, -right, bearing + 90),
-    ];
-    const ring: [number, number][] = corners.map((corner) => [corner.lon, corner.lat]);
-    ring.push(ring[0]);
-    features.push({
-      type: 'Feature',
-      properties: { id: `road-${index}`, kind, color },
-      geometry: { type: 'Polygon', coordinates: [ring] },
-    });
-  }
-  return { type: 'FeatureCollection', features };
+  const features = mitredBand(
+    route,
+    -CARRIAGEWAY.halfWidthM,
+    CARRIAGEWAY.halfWidthM,
+    MITER_LIMIT,
+    (index) => ({ id: `road-${index}`, kind, color }),
+  );
+  return { type: 'FeatureCollection', features: features.slice(0, CARRIAGEWAY.maxSegments) };
 }
 
 /**
@@ -2585,6 +2997,15 @@ export interface Poi {
    * suite, and painting the block would claim the whole building is a cafe.
    */
   footprint?: RoamPoint[];
+  /**
+   * Whether OpenStreetMap tags the outline as a BUILDING (`building=*`).
+   *
+   * An amenity on a way is often tagged on the GROUNDS rather than on the
+   * building: `amenity=hospital` over a campus, `amenity=school` over its
+   * playing fields. An outline like that is a plot, not a wall, and extruding it
+   * stands a block in the street that crosses it.
+   */
+  building?: boolean;
   /** The footprint's own height, from `height` or `building:levels`. */
   height?: number;
   /** Where the footprint starts, from `min_height` / `building:min_level`. */
@@ -2837,6 +3258,7 @@ export function parsePois(payload: unknown): Poi[] {
     const featureKey = `${kind}:${id}`;
     const prior = byFeature.get(featureKey);
     if (prior) {
+      prior.building = prior.building || Boolean(tags['building']);
       if (footprint && !prior.footprint) {
         prior.footprint = footprint;
         prior.lat = lat;
@@ -2855,6 +3277,7 @@ export function parsePois(payload: unknown): Poi[] {
       lon,
       kind,
       name: (tags['name'] ?? tags['brand'] ?? '').trim() || null,
+      building: Boolean(tags['building']),
       website:
         (tags['website'] ?? tags['contact:website'] ?? tags['brand:website'] ?? '').trim() ||
         null,
@@ -3147,6 +3570,18 @@ export const CIVIC_ROOF_LAYER = 'drive-civic-roofs';
  * under a storey: nothing gains a floor and the roof cap still sits above it.
  */
 export const CIVIC_TOP_M = 0.3;
+/**
+ * The largest outline a civic wall may be painted from, in square metres —
+ * unless OpenStreetMap says the outline itself is a building.
+ *
+ * An `amenity=hospital` way is usually the CAMPUS (see `Poi.building`), and a
+ * wall extruded over one covers whatever street crosses it: measured on the
+ * bench 2026-12-08, Landakotsspítali's 7,245 m² grounds were drawn across the
+ * driven street in Reykjavík — a block in the middle of the road, and a wall in
+ * the collision layers the car stopped dead at. A single civic building is well
+ * under this; a plot, a car park or playing fields are well over.
+ */
+export const CIVIC_FOOTPRINT_MAX_M2 = 3000;
 /** A civic building tagged with no height is a hall, not a shed. */
 export const CIVIC_DEFAULT_HEIGHT_M = 11;
 
@@ -3322,6 +3757,12 @@ export function civicBuildingCollection(pois: readonly Poi[]): FeatureCollection
   const features: Array<Feature<Polygon>> = [];
   for (const poi of pois) {
     if (!poi.footprint || !isCivicKind(poi.kind) || poi.footprint.length < 3) {
+      continue;
+    }
+    // Grounds, not a building: see `CIVIC_FOOTPRINT_MAX_M2`. A tagged building
+    // keeps its wall however big it is; an untagged plot only if it could BE a
+    // building.
+    if (!poi.building && ringAreaM2(poi.footprint) > CIVIC_FOOTPRINT_MAX_M2) {
       continue;
     }
     const ring: Array<[number, number]> = poi.footprint.map((point) => [point.lon, point.lat]);
@@ -5765,6 +6206,12 @@ export const POLICE = {
   chaseMaxMph: 85,
   /** Inside this a chasing car has you. */
   caughtM: 9,
+  /** Inside this a cruiser fires; outside it the pursuit is still closing. */
+  fireM: 34,
+  /** One police round each this often while the car is in range. */
+  fireMs: 1_400,
+  /** How long a police round takes to cross the gap it was fired across. */
+  shotFlightMs: 450,
   /** How long the lights say `pulled over` before the car goes back on patrol. */
   pulledMs: 6_000,
   /** A pursuit with nothing illegal for this long stands down. */
@@ -5869,6 +6316,9 @@ export function patrolPosts(routeMetres: number, count: number = POLICE.count): 
   }
   return out;
 }
+
+/** Every this many metres of solo driving is worth one point. */
+export const SOLO_SCORE_STEP_M = 100;
 
 /** A patrol car's next position, wrapped inside its own road. */
 export function patrolStep(metres: number, metresStep: number, routeMetres: number): number {

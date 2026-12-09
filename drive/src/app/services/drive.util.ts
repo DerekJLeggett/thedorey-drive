@@ -41,6 +41,24 @@ export const DRIVE = {
 export type DrivePad = 'throttle' | 'brake' | 'left' | 'right' | 'up' | 'down';
 
 /**
+ * The controls line under the windshield.
+ *
+ * A driver on a pad is not sent looking for keys they cannot press: the same
+ * sentence names the buttons that are actually under their thumbs. The pads are
+ * the standard W3C mapping the page already reads — left stick steer and
+ * pedals, A the trigger, Y the turret, B the kicker, the right stick the look,
+ * and the D-pad the view height — so the two lines are one list in two hands.
+ */
+export function controlsLine(pad: boolean): string {
+  // The DEFAULT scheme, kept here so this module stays import-free for the
+  // `node --test` reader; the page's live line is built from the player's own
+  // bindings by `controls.util.ts`, with the same words.
+  return pad
+    ? 'Left stick steer · LT/RT pedals · A fire · Y turret · B jump · Right stick look · D-pad view'
+    : 'W/S pedals · A/D steer · Space fire · T turret · J jump · Q/E look · ↑/↓ view';
+}
+
+/**
  * How hard a control is held, as a fraction of its travel.
  *
  * A gamepad trigger is ANALOG, and a throttle that only knows `pressed` is a
@@ -145,6 +163,9 @@ export interface DrivePlace {
 /** A few streets worth starting on, one per continent and a couple of islands. */
 export const PRESETS: readonly DrivePlace[] = [
   { name: 'Phoenix', lat: 33.4484, lon: -112.074 },
+  // Tempe Town Lake, where the USS Arizona is at anchor: the one city on this
+  // list whose street has a landmark to fly over.
+  { name: 'Tempe', lat: 33.4332, lon: -111.9355 },
   { name: 'Manhattan', lat: 40.758, lon: -73.9855 },
   { name: 'London', lat: 51.5074, lon: -0.1278 },
   { name: 'Paris', lat: 48.8586, lon: 2.2945 },
@@ -394,11 +415,54 @@ export function yawShare(mps: number): number {
 /** The share of the full slip angle this speed can hold, 0..1. */
 export function slipShare(mps: number): number {
   const speed = Math.abs(mps);
-  return clamp(
+  // A CURVE, not a line: the straight ramp kinked at both ends, so a car
+  // crossing ~17 mph gained slip in a single frame. Smoothstep keeps the same
+  // ends — none below `slipFromMps`, all of it at `slipFullMps` — without the
+  // step. The room and the Rust room carry the same curve.
+  const at = clamp(
     (speed - VEHICLE.slipFromMps) / (VEHICLE.slipFullMps - VEHICLE.slipFromMps),
     0,
     1,
   );
+  return at * at * (3 - 2 * at);
+}
+
+/**
+ * The tyre's own friction curve, in the shape the engine defaults describe.
+ *
+ * Unity's `WheelCollider` and Bullet's `btRaycastVehicle` both price lateral
+ * force with four numbers: an EXTREMUM slip where the tyre makes its most side
+ * force, and an ASYMPTOTE it falls back to once it is sliding instead of
+ * gripping. This is the same curve, in units of `VEHICLE.slipDeg` (1 is full
+ * lock on dry tarmac).
+ *
+ * The slip ANGLE is deliberately not curved: an angle does not do that, and a
+ * car sliding at 60 mph still points well off its travel. What the curve prices
+ * is the FORCE the tyres are making, which is what a slide costs in speed — past
+ * full lock an extra degree buys less drag than the first one did, and no slide
+ * is ever free.
+ */
+export const SLIP_CURVE = {
+  /** Side force peaks at full lock, which is the angle the model caps at. */
+  extremumSlip: 1,
+  extremumValue: 1,
+  /** `stepVehicle` already caps the angle here (1.6 × full lock). */
+  asymptoteSlip: 1.6,
+  asymptoteValue: 0.72,
+} as const;
+
+/** The share of peak side force the tyres still make at this slip, 0..1. */
+export function slipGrip(deg: number): number {
+  const slip = Math.abs(deg) / VEHICLE.slipDeg;
+  if (slip <= SLIP_CURVE.extremumSlip) {
+    return clamp(slip / SLIP_CURVE.extremumSlip, 0, 1) * SLIP_CURVE.extremumValue;
+  }
+  const fall = clamp(
+    (slip - SLIP_CURVE.extremumSlip) / (SLIP_CURVE.asymptoteSlip - SLIP_CURVE.extremumSlip),
+    0,
+    1,
+  );
+  return SLIP_CURVE.extremumValue - (SLIP_CURVE.extremumValue - SLIP_CURVE.asymptoteValue) * fall;
 }
 
 /**
@@ -490,8 +554,13 @@ export function stepVehicle(
   // A slide costs speed, in the square of the slip: a long drift is a slow one.
   // Less grip costs MORE, because the tyres have less to push the car along
   // with — the same slide on a wet road sheds speed faster than on dry tarmac.
-  const slide = clamp(Math.abs(slip) / VEHICLE.slipDeg, 0, 1);
-  const scrub = (VEHICLE.scrubMphPerSec * slide * slide * dt) / traction;
+  const slide = clamp(Math.abs(slip) / VEHICLE.slipDeg, 0, SLIP_CURVE.asymptoteSlip);
+  // A slide costs speed in the square of the slip — momentum, so a long drift is
+  // a slow one — and the tyre curve flattens its tail: past full lock the tyres
+  // are sliding, so an extra degree buys less drag than the first one did.
+  // Less grip costs MORE, because the tyres have less to push the car along
+  // with — the same slide on a wet road sheds speed faster than on dry tarmac.
+  const scrub = (VEHICLE.scrubMphPerSec * slide * slide * slipGrip(slip) * dt) / traction;
   const speedMph = driven - Math.sign(driven) * Math.min(Math.abs(driven), scrub);
   return { speedMph, bearing, moveBearing, steer, slipDeg: slip };
 }
@@ -526,6 +595,56 @@ export function placeText(lat: number, lon: number): string {
   const ns = lat >= 0 ? 'N' : 'S';
   const we = lon >= 0 ? 'E' : 'W';
   return `${Math.abs(lat).toFixed(4)}° ${ns}, ${Math.abs(lon).toFixed(4)}° ${we}`;
+}
+
+/**
+ * The car's kicker: a hop priced by where it must get to and how long it should
+ * take, rather than by a gravity and a launch picked by hand.
+ *
+ * `h = v₀²/2g` and `t = v₀/g`, solved the other way round: `2h/t` is the launch
+ * that reaches the height exactly at the apex, and `2h/t²` the gravity that
+ * brings the car back in the same time. A shade under three g, which is the
+ * standard trick — at 9.8 the hop is over before a driver can read it.
+ *
+ * The room keeps the same numbers (`JUMP_*` in `host/room.mjs`), so a solo hop
+ * and a room hop are one jump.
+ */
+const JUMP_HEIGHT_M = 5;
+const JUMP_APEX_SEC = 0.6;
+export const JUMP = {
+  heightM: JUMP_HEIGHT_M,
+  apexSec: JUMP_APEX_SEC,
+  /** Below this the car is parked, and a parked car does not jump. */
+  minMph: 18,
+  launchMps: (2 * JUMP_HEIGHT_M) / JUMP_APEX_SEC,
+  gravityMps2: (2 * JUMP_HEIGHT_M) / (JUMP_APEX_SEC * JUMP_APEX_SEC),
+} as const;
+
+/** One frame of a car in the air: up under the launch, then down, never below 0. */
+export function stepHop(
+  altitudeM: number,
+  climbMps: number,
+  dtSec: number,
+): { altitudeM: number; climbMps: number } {
+  const dt = clamp(dtSec, 0, DRIVE.maxFrameSec);
+  const next = climbMps - JUMP.gravityMps2 * dt;
+  // Trapezoid, not the launch value alone: that step is exact for a parabola,
+  // where the plain one overshoots the apex by `g·t·dt/2`.
+  const up = Math.max(0, altitudeM) + ((climbMps + next) / 2) * dt;
+  if (up <= 0) {
+    return { altitudeM: 0, climbMps: 0 };
+  }
+  return { altitudeM: up, climbMps: next };
+}
+
+/**
+ * The car's own weak words for a hop: nothing on the road, or how high it is.
+ */
+export function hopLine(metres: number): string | null {
+  if (!Number.isFinite(metres) || metres < 0.5) {
+    return null;
+  }
+  return `Air ${Math.round(metres)} m`;
 }
 
 export function speedLine(mph: number): string {

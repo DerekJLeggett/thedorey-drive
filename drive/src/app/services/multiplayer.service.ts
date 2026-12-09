@@ -46,11 +46,44 @@ export interface MultiplayerPlayer {
    * flat.
    */
   roll?: number;
+  /**
+   * The roof turret's bearing in degrees, sent only while it is OFF the nose.
+   *
+   * A barrel on the car's own heading says nothing (it repeats `bearing`) and a
+   * full room's tick has a byte budget, so the room omits it there: a page draws
+   * `turret ?? bearing`.
+   */
+  turret?: number;
+  /** The id the turret's radar is holding, or absent when it holds nothing. */
+  lock?: string | null;
+  /**
+   * For the street's foe: the last driver the room says hit it.
+   *
+   * A foe is a player row with no splat, so this is how the battle assistant
+   * can credit the hit instead of congratulating whoever was near the health
+   * bar when it moved.
+   */
+  lastHitBy?: string | null;
   health: number;
   score: number;
   lap: number;
   checkpoint: number;
   connected: boolean;
+}
+
+/**
+ * A room-owned police cruiser: a body with no player row and no score of its own.
+ *
+ * The page draws it and reads its lights, but the room owns where it is and
+ * what its rounds cost. `speedMph` is published so a still cruiser and a
+ * pursuit read differently on the road.
+ */
+export interface MultiplayerPolice {
+  id: string;
+  lat: number;
+  lon: number;
+  bearing: number;
+  speedMph: number;
 }
 
 export interface MultiplayerInput {
@@ -67,6 +100,26 @@ export interface MultiplayerInput {
    * one; the room's answer is to hold the car, never to move it.
    */
   wall: boolean;
+  /**
+   * The bearing the driver asks the roof turret for, in degrees.
+   *
+   * A turret is not a nose: the page asks for where the driver is LOOKING and
+   * the room slews the barrel there, so a car beside them can be painted
+   * without turning the wheel. Ignored while `auto` is on — the room's radar
+   * owns the barrel then.
+   */
+  aim?: number | null;
+  /** Whether the turret's own radar may pick a contact and fire at it. */
+  auto?: boolean;
+  /** The kicker: a press launches a rolling car, a hold does not re-launch it. */
+  jump?: boolean;
+  /**
+   * Which contact the radar takes when more than one is on the scope.
+   *
+   * `foe` is the street's own monster; anything else — including nothing — reads
+   * as `near`, which is the nearest contact of any kind.
+   */
+  prefer?: 'near' | 'foe' | null;
 }
 
 /**
@@ -157,6 +210,8 @@ interface Snapshot {
    */
   route?: MultiplayerPoint[];
   players: MultiplayerPlayer[];
+  /** The room's cruisers; absent on a room built before them. */
+  police?: MultiplayerPolice[];
   shots?: MultiplayerShot[];
   splats?: MultiplayerSplat[];
   /** Absent on a room built before matches existed; read as no round. */
@@ -178,6 +233,7 @@ export class MultiplayerService {
   readonly error = signal<string | null>(null);
   readonly playerId = signal<string | null>(null);
   readonly players = signal<MultiplayerPlayer[]>([]);
+  readonly police = signal<MultiplayerPolice[]>([]);
   readonly route = signal<MultiplayerPoint[]>([]);
   readonly shots = signal<MultiplayerShot[]>([]);
   readonly splats = signal<MultiplayerSplat[]>([]);
@@ -230,6 +286,10 @@ export class MultiplayerService {
     rise: false,
     lower: false,
     wall: false,
+    aim: null,
+    auto: false,
+    prefer: 'near',
+    jump: false,
   };
   private sequence = 0;
   private reconnectDelayMs = 350;
@@ -268,6 +328,10 @@ export class MultiplayerService {
       rise: Boolean(input.rise),
       lower: Boolean(input.lower),
       wall: Boolean(input.wall),
+      aim: Number.isFinite(input.aim) ? Number(input.aim) : null,
+      auto: Boolean(input.auto),
+      prefer: input.prefer === 'foe' ? 'foe' : 'near',
+      jump: Boolean(input.jump),
     };
   }
 
@@ -281,6 +345,7 @@ export class MultiplayerService {
     this.error.set(null);
     this.playerId.set(null);
     this.players.set([]);
+    this.police.set([]);
     this.route.set([]);
     this.shots.set([]);
     this.splats.set([]);
@@ -417,6 +482,7 @@ export class MultiplayerService {
         altitude: Number.isFinite(player.altitude) ? player.altitude : 0,
       })),
     );
+    this.police.set(validPolice(snapshot.police));
     if (Array.isArray(snapshot.route)) {
       this.route.set(validRoute(snapshot.route));
     }
@@ -596,6 +662,22 @@ export function nextRoomStreetChoice(
   return current.length >= 2 ? { route: current, shelfIndex: -1 } : null;
 }
 
+export function validPolice(police: MultiplayerPolice[] | undefined): MultiplayerPolice[] {
+  return (police ?? [])
+    .filter(
+      (unit) =>
+        !!unit &&
+        typeof unit.id === 'string' &&
+        Number.isFinite(unit.lat) &&
+        Number.isFinite(unit.lon) &&
+        Number.isFinite(unit.bearing) &&
+        Number.isFinite(unit.speedMph) &&
+        Math.abs(unit.lat) <= 85 &&
+        Math.abs(unit.lon) <= 180,
+    )
+    .slice(0, 8);
+}
+
 export function validShots(shots: MultiplayerShot[] | undefined): MultiplayerShot[] {
   return (shots ?? [])
     .filter(
@@ -773,18 +855,18 @@ export function roomPreviewLine(preview: RoomPreview | null): string {
         : 'The room is empty — you would be the first in.',
     );
   }
-  const drivers = preview.players
-    .filter((player) => player.mode === 'drive')
-    .map((player) => player.name);
-  const fliers = preview.players
-    .filter((player) => player.mode === 'fly')
-    .map((player) => `${player.name} at ${Math.round(player.altitude)} m`);
+  // COUNTS, not names. The lobby is not a directory: a child deciding whether
+  // to join needs to know how busy the room is, and who is in it is exactly the
+  // identity this game does not collect or share.
+  const drivers = preview.players.filter((player) => player.mode === 'drive').length;
+  const fliers = preview.players.filter((player) => player.mode === 'fly');
   const parts: string[] = [];
-  if (drivers.length) {
-    parts.push(`🚗 ${drivers.join(', ')}`);
+  if (drivers) {
+    parts.push(`🚗 ${drivers} driving`);
   }
   if (fliers.length) {
-    parts.push(`✈ ${fliers.join(', ')}`);
+    const highest = Math.round(Math.max(...fliers.map((player) => player.altitude || 0)));
+    parts.push(`✈ ${fliers.length} flying${highest > 0 ? ` at ${highest} m` : ''}`);
   }
   return withMatch(`In the room now: ${parts.join(' · ')}`);
 }

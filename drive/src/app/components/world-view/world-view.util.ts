@@ -839,6 +839,46 @@ export function satelliteInsertBefore(
   return above?.id;
 }
 
+/**
+ * Where the globe sea goes: under the photograph when it is on, else at the
+ * ground/label boundary.
+ *
+ * Both answers are above the basemap's own `water` fill — the photograph is
+ * inserted after the last ground fill, and so is the fallback — which is what
+ * lets the calm tile replace the flat blue. It must go BELOW the raster: a
+ * photograph is opaque, and an ocean painted over it is a texture on a picture.
+ * `addLayer(sea, raster)` is what puts it there.
+ */
+export function worldWaterInsertBefore(
+  layers: StyleLayerRef[] | undefined,
+  satelliteLayerId: string = SATELLITE_LAYER_ID,
+): string | undefined {
+  if ((layers ?? []).some((layer) => layer.id === satelliteLayerId)) return satelliteLayerId;
+  return satelliteInsertBefore(layers);
+}
+
+/**
+ * The night pass: one translucent veil over the whole map, labels included.
+ *
+ * Dimming only the land would leave dark labels on dark ground; dimming the
+ * land and recolouring the labels means remembering and restoring every symbol
+ * layer's paint, which a view preference cannot depend on. One veil is the
+ * reversible answer — the sea has already taken its own night palette, and the
+ * photograph, the buildings and the labels all go down with the land. It is a
+ * `background` layer on top of the style, so turning the switch off removes one
+ * layer and restores exactly what was there.
+ */
+export const NIGHT_VEIL_LAYER_ID = 'world-night-veil';
+export const NIGHT_VEIL_COLOR = 'rgba(6, 12, 20, 0.34)';
+
+export function nightVeilLayer(): LayerSpecification {
+  return {
+    id: NIGHT_VEIL_LAYER_ID,
+    type: 'background',
+    paint: { 'background-color': NIGHT_VEIL_COLOR },
+  };
+}
+
 // ---------------------------------------------------------------------------
 // The view switches, remembered per profile
 // ---------------------------------------------------------------------------
@@ -853,10 +893,16 @@ export function satelliteInsertBefore(
 export interface ViewPrefs {
   satellite: boolean;
   labels: boolean;
+  /** The sea's own hour: independent of the imagery switches. */
+  nightSea: boolean;
 }
 
-/** What a first visit opens with: the photograph on, no label overlay. */
-export const VIEW_DEFAULTS: ViewPrefs = Object.freeze({ satellite: true, labels: false });
+/** What a first visit opens with: the photograph on, no labels, daylight sea. */
+export const VIEW_DEFAULTS: ViewPrefs = Object.freeze({
+  satellite: true,
+  labels: false,
+  nightSea: false,
+});
 
 /** One key per profile, so one person's map cannot be another's. */
 export function viewPrefsKey(profileId: number): string {
@@ -887,20 +933,31 @@ export function parseViewPrefs(raw: string | null | undefined): ViewPrefs {
   const satellite =
     typeof record['satellite'] === 'boolean' ? record['satellite'] : VIEW_DEFAULTS.satellite;
   const labels = typeof record['labels'] === 'boolean' ? record['labels'] : VIEW_DEFAULTS.labels;
-  return { satellite, labels: satellite && labels };
+  const nightSea =
+    typeof record['nightSea'] === 'boolean' ? record['nightSea'] : VIEW_DEFAULTS.nightSea;
+  return { satellite, labels: satellite && labels, nightSea };
 }
 
 /** The imagery switch, and the labels it carries: turning it off drops both. */
 export function withSatellite(prefs: ViewPrefs, on: boolean): ViewPrefs {
-  return { satellite: on, labels: on ? prefs.labels : false };
+  return { satellite: on, labels: on ? prefs.labels : false, nightSea: prefs.nightSea };
 }
 
 /** The labels switch: labels over nothing imply the imagery they annotate. */
 export function withLabels(prefs: ViewPrefs, on: boolean): ViewPrefs {
-  return { satellite: prefs.satellite || on, labels: on };
+  return { satellite: prefs.satellite || on, labels: on, nightSea: prefs.nightSea };
+}
+
+/** The sea's switch: independent of the imagery, so it changes only itself. */
+export function withNightSea(prefs: ViewPrefs, on: boolean): ViewPrefs {
+  return { satellite: prefs.satellite, labels: prefs.labels, nightSea: on };
 }
 
 export function serializeViewPrefs(prefs: ViewPrefs): string {
-  return JSON.stringify({ satellite: prefs.satellite, labels: prefs.labels });
+  return JSON.stringify({
+    satellite: prefs.satellite,
+    labels: prefs.labels,
+    nightSea: prefs.nightSea,
+  });
 }
 
