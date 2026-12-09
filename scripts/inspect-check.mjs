@@ -368,9 +368,13 @@ try {
   await startHost();
   const { chromium } = loadPlaywright();
   browser = await chromium.launch({ headless: true });
+  // ONE device pixel per CSS pixel, not two: the capture is what the runner
+  // pays for, and a 4.6 m car at z22 is still ~350 px wide in this frame. The
+  // thresholds below are this frame's own, measured on it, and half their old
+  // values because the frame has a quarter of the pixels.
   const page = await browser.newPage({
     viewport: { width: 1200, height: 800 },
-    deviceScaleFactor: 2,
+    deviceScaleFactor: 1,
   });
   await page.addInitScript(
     ([road, corner]) => {
@@ -451,7 +455,9 @@ try {
   console.log('inspect-check night', JSON.stringify({ ...night, hour, shot: nightOut }));
 
   const failures = [];
-  if (metrics.pixels < 60_000) {
+  // MEASURED on this frame: 30 700–35 700 paint pixels for a whole car, so the
+  // floor is half the low end — a model that is not drawn leaves a handful.
+  if (metrics.pixels < 15_000) {
     failures.push(`only ${metrics.pixels} car pixels — the model is not being drawn`);
   }
   if (metrics.share < 0.85) {
@@ -459,7 +465,7 @@ try {
       `the largest piece is ${(metrics.share * 100).toFixed(1)}% of the car — the model is fragmented`,
     );
   }
-  if (metrics.boxWidth < 250 || metrics.boxHeight < 120) {
+  if (metrics.boxWidth < 125 || metrics.boxHeight < 60) {
     failures.push(`the car's silhouette is ${metrics.boxWidth}x${metrics.boxHeight} px — too small to judge`);
   }
   // MEASURED on this street at the chase camera: 5 286 lit-window pixels. The
