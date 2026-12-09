@@ -658,14 +658,14 @@ until the 400 was traced.
 ## Publishing this as its own repository
 
 The tree is maintained inside TheDorey so the page and its consumers cannot
-drift; publishing is a subtree push of exactly this directory:
-
-`drive/src/app` is vendored, never edited in place: `drive/sync.mjs` walks the
-real import graph from the app's `drive.component.ts` and copies every file it
-reaches. The app and this copy are back in step — the police, the solo score and
-the directions had only ever existed here, and were copied back into
+drift. `drive/src/app` is vendored, never edited in place: `drive/sync.mjs` walks
+the real import graph from the app's `drive.component.ts` and copies every file
+it reaches. The app and this copy are back in step — the police, the solo score
+and the directions had only ever existed here, and were copied back into
 `frontend/src/app`, so one page is now one page in both places. When the app
 changes again, re-vendor and commit the result rather than editing the copy.
+
+Publishing is a subtree push of exactly this directory:
 
 ```bash
 git subtree push --prefix=standalone <remote> main
