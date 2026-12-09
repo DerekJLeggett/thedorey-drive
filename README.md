@@ -708,7 +708,20 @@ node scripts/prebuild-roads.mjs --cities Phoenix,Tokyo
 
 A served street is stamped current, so pressing a prebuilt city drives it and
 no longer asks Overpass at all — keeping the store current is what the script is
-for, and “Read this street again” still asks the map on demand. A city the
+for, and “Read this street again” still asks the map on demand. A scheduled
+workflow (`.github/workflows/refresh-roads.yml`) re-runs the script weekly and
+force-pushes the result to the `prebuilt` branch — a branch, not `main`, because
+this repository is a subtree target and a bot commit on `main` would make the
+next subtree push a non-fast-forward. The deployed host follows that branch
+(`DRIVE_ROADS_URL` in `deploy/drive.service`) at start and twice a day, keeping
+its deployed copy whenever the branch is unreachable or empty, so a map refresh
+needs no redeploy.
+
+Two smaller answers to the same wait: a **typed corner is read quietly** 1.2 s
+after typing stops (`roamHere`'s own page-side store, no button, no spinner), and
+the setup panel says what the next press costs BEFORE it starts — “a saved street
+answers this corner” or “OpenStreetMap can take a minute or two”. A typed point
+that is already fresh costs no request. A city the
 service cannot answer is left out of the store and the corner waits for Overpass
 exactly as before; the host's rows and this browser's are merged by corner, the
 newer copy winning. Nothing writes the store but that script — an unauthenticated

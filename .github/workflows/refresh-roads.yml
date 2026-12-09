@@ -1,0 +1,68 @@
+name: Refresh the prebuilt streets
+
+# The store the host serves at /api/roads is a snapshot of OpenStreetMap, so it
+# ages like one. This job drives the page at every named city (the page's own
+# parser, so the rows cannot disagree with what a browser builds) and pushes
+# the result to the `prebuilt` branch — NOT main, because this repository is a
+# `git subtree push` target and a commit on main would make the next subtree
+# push a non-fast-forward.
+#
+# The deployed host reads that branch (`DRIVE_ROADS_URL` in deploy/drive.service)
+# at start and twice a day, so a refreshed store reaches production without a
+# redeploy and without anybody running the script by hand.
+on:
+  schedule:
+    # Mondays, 04:17 UTC — off the hour, away from everybody's cron.
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: refresh-roads
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    name: Rebuild the named corners
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: drive/package-lock.json
+
+      - name: Build the page's dependencies
+        working-directory: drive
+        run: npm ci --no-audit --no-fund
+
+      - name: Install a browser
+        working-directory: drive
+        run: |
+          npm i --no-save playwright@1.49.1
+          npx playwright install --with-deps chromium
+
+      # The script starts the dev server itself and writes host/prebuilt-roads.json
+      # as each city answers, so a slow public service costs only that city.
+      - name: Prebuild the named corners
+        run: node scripts/prebuild-roads.mjs
+
+      - name: Push the store to the prebuilt branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "$(git status --porcelain host/prebuilt-roads.json)" ]; then
+            echo "The store did not change; nothing to publish."
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add host/prebuilt-roads.json
+          git commit -m 'Refresh the prebuilt streets'
+          # The branch is a snapshot, not a history: replace it so the weekly
+          # rebuild does not grow the repository by a megabyte every run.
+          git push --force origin "HEAD:refs/heads/prebuilt"

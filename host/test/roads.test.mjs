@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { cornerKey, parseRoadStore, prebuiltAt } from '../roads.mjs';
+import { cornerKey, parseRoadStore, prebuiltAt, refreshRoadStore } from '../roads.mjs';
 
 function row(key, atMs) {
   return {
@@ -68,6 +68,34 @@ test('only the asked-for corner comes back, stamped now so the press drives it',
   assert.equal(answer[0].atMs, now);
   assert.deepEqual(prebuiltAt(rows, 51.5074, -0.1278, now), []);
   assert.deepEqual(prebuiltAt(rows, NaN, -112.074, now), []);
+});
+
+test('a refreshed store replaces the deployed one, a bad answer does not', async () => {
+  const newer = row('33.448,-112.074', 9_000);
+  const base = [row('40.758,-73.985', 1_000)];
+  const answer = (text, ok = true) => async () => ({ ok, text: async () => text });
+
+  const refreshed = await refreshRoadStore({
+    url: 'https://example.test/roads.json',
+    base,
+    fetchImpl: answer(JSON.stringify({ roads: [newer] })),
+  });
+  assert.equal(refreshed.length, 1);
+  assert.equal(refreshed[0].key, '33.448,-112.074');
+
+  for (const fetchImpl of [
+    answer('not json'),
+    answer('{"roads":[]}'),
+    answer('{}', false),
+    async () => {
+      throw new Error('offline');
+    },
+  ]) {
+    const kept = await refreshRoadStore({ url: 'https://example.test/roads.json', base, fetchImpl });
+    assert.equal(kept, base, 'a failed refresh must keep the working store');
+  }
+
+  assert.equal(await refreshRoadStore({ base, url: '' }), base);
 });
 
 test('the newest prebuilt copy of a corner comes first', () => {

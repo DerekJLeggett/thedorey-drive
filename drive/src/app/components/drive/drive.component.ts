@@ -173,6 +173,7 @@ import {
   ROAM_SAVES_KEY,
   saveRoadLine,
   savedRoadFor,
+  savedRoadFresh,
   savedRoadNeedsRefresh,
   savedRoadNames,
   SavedRoad,
@@ -191,6 +192,7 @@ import {
   roamNote,
   roamPlan,
   roamPlanNote,
+  pressTimeNote,
   roamRetryWanted,
   routeLine,
   routePoint,
@@ -1884,6 +1886,25 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
     () => this.lat() !== null && this.lon() !== null && !this.roamBusy(),
   );
   /**
+   * The next press's cost, before it is pressed.
+   *
+   * Read from the SAME store the press reads, and re-drawn when that store
+   * changes (a quiet read landing, a prebuilt street arriving), so the sentence
+   * cannot promise a wait the press does not pay or hide one it does.
+   */
+  readonly roamReadyNote = computed(() => {
+    if (this.roamBusy()) {
+      return null;
+    }
+    const lat = this.lat();
+    const lon = this.lon();
+    if (lat === null || lon === null) {
+      return null;
+    }
+    const saved = savedRoadFor(this.savedRoadList(), roamCacheKey(lat, lon));
+    return pressTimeNote(saved?.atMs ?? null, Date.now());
+  });
+  /**
    * Where the chase camera is, and which way the street runs there — the SAME
    * distance walk, so the map, odometer and HUD cannot disagree.
    */
@@ -1967,6 +1988,8 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   readonly storedHere = computed(() => this.storedDrive() && this.sequence().length > 0);
   /** The last road a press found, so a second press spends no query. */
   private roamCache: { key: string; road: RoamRoad; atMs: number } | null = null;
+  /** The quiet read a typed corner gets, so the press that follows is instant. */
+  private prefetchTimer: ReturnType<typeof setTimeout> | null = null;
   /**
    * The last roam's sentence WITHOUT its retry promise.
    *
@@ -2312,6 +2335,10 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    if (this.prefetchTimer) {
+      clearTimeout(this.prefetchTimer);
+      this.prefetchTimer = null;
+    }
     this.alive = false;
     document.removeEventListener('keydown', this.onKeyDown, true);
     document.removeEventListener('keyup', this.onKeyUp, true);
@@ -2625,10 +2652,51 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
 
   onLatInput(event: Event): void {
     this.latText.set((event.target as HTMLInputElement).value);
+    this.armPrefetch();
   }
 
   onLonInput(event: Event): void {
     this.lonText.set((event.target as HTMLInputElement).value);
+    this.armPrefetch();
+  }
+
+  /**
+   * Read a typed corner QUIETLY while the finger is off the button.
+   *
+   * Typing a point and then pressing it is the one roam the page can see
+   * coming: the coordinates sit in the fields, nobody is waiting, and a street
+   * read now turns the press into an instant drive. Debounced, because every
+   * keystroke is a new point, and skipped where a fresh street already answers.
+   */
+  private armPrefetch(): void {
+    if (this.prefetchTimer) {
+      clearTimeout(this.prefetchTimer);
+    }
+    this.prefetchTimer = setTimeout(() => {
+      this.prefetchTimer = null;
+      void this.prefetchCorner();
+    }, 1_200);
+  }
+
+  private async prefetchCorner(): Promise<void> {
+    const lat = this.lat();
+    const lon = this.lon();
+    if (!this.alive || !this.shell || this.roamBusy() || lat === null || lon === null) {
+      return;
+    }
+    await this.roadsReady;
+    const key = roamCacheKey(lat, lon);
+    const nowLat = this.lat();
+    const nowLon = this.lon();
+    // Typed past while the store was being read: that corner is not this one.
+    if (nowLat === null || nowLon === null || roamCacheKey(nowLat, nowLon) !== key) {
+      return;
+    }
+    const saved = savedRoadFor(this.loadSavedRoads(), key);
+    if (saved && savedRoadFresh(saved.atMs, Date.now())) {
+      return;
+    }
+    void this.refreshStoredRoad(key, lat, lon, false);
   }
 
   applyPreset(place: DrivePlace): void {
@@ -4971,7 +5039,12 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
    * and a public service having a bad hour must not become a sentence over a
    * working drive.
    */
-  private async refreshStoredRoad(key: string, lat: number, lon: number): Promise<void> {
+  private async refreshStoredRoad(
+    key: string,
+    lat: number,
+    lon: number,
+    announce = true,
+  ): Promise<void> {
     if (this.refreshKeys.has(key)) {
       return;
     }
@@ -4999,7 +5072,11 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       }
       this.rememberRoad(key, road);
       this.roamCache = { key, road, atMs: Date.now() };
-      if (!this.roamBusy() && roamCacheKey(this.lat() ?? lat, this.lon() ?? lon) === key) {
+      if (
+        announce &&
+        !this.roamBusy() &&
+        roamCacheKey(this.lat() ?? lat, this.lon() ?? lon) === key
+      ) {
         this.message.set(
           'OpenStreetMap sent an updated version of this street — press Drive here again to drive it.',
         );

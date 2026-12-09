@@ -23,6 +23,9 @@ EnvironmentFile=-/etc/drive/drive.env
 Environment=NODE_ENV=production
 Environment=DRIVE_DIST=/opt/drive/drive/dist/drive/browser
 Environment=DRIVE_STATS_FILE=/var/lib/drive/stats.json
+# The refreshed store the scheduled workflow publishes (see README). The host
+# reads it at start and twice a day and keeps its deployed copy on any failure.
+Environment=DRIVE_ROADS_URL=https://raw.githubusercontent.com/DerekJLeggett/thedorey-drive/prebuilt/host/prebuilt-roads.json
 
 ExecStart=/usr/local/bin/node server.mjs
 Restart=always

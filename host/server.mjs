@@ -44,7 +44,7 @@
 import { feed as az511Feed, status as az511Status } from './az511.mjs';
 import { newPlayerKey, playerCookie, playerKeyOf } from './identity.mjs';
 import { leaderboardBody, leaderboardHtml } from './leaderboard.mjs';
-import { loadRoadStore, prebuiltAt } from './roads.mjs';
+import { loadRoadStore, prebuiltAt, refreshRoadStore } from './roads.mjs';
 import { RoomHub, attachRoom } from './room.mjs';
 import { StatsStore } from './stats.mjs';
 import { createReadStream, existsSync, statSync } from 'node:fs';
@@ -97,7 +97,16 @@ const LOG_REQUESTS = String(process.env.DRIVE_LOG ?? '1') !== '0';
  * page that waits for Overpass, which is what it did before this existed.
  */
 const ROADS_FILE = (process.env.DRIVE_ROADS_FILE ?? join(HERE, 'prebuilt-roads.json')).trim();
-const ROADS = loadRoadStore(ROADS_FILE);
+/**
+ * The published branch a scheduled job refreshes the store on, if any.
+ *
+ * The store is a map snapshot; without this, a box would serve the streets it
+ * was deployed with until somebody ran the script by hand. The host reads the
+ * branch at start and twice a day, keeps the working store on any failure, and
+ * needs no redeploy to follow the map.
+ */
+const ROADS_URL = (process.env.DRIVE_ROADS_URL ?? '').trim();
+let ROADS = loadRoadStore(ROADS_FILE);
 
 const MIME = new Map(Object.entries({
   '.html': 'text/html; charset=utf-8',
@@ -558,4 +567,35 @@ server.listen(PORT, HOST, () => {
   );
   console.log(`  logos:   /api/logo → ${LOGO_HOST}${LOGO_PATH}`);
   console.log(`  log:     ${LOG_REQUESTS ? 'one JSON line per request (DRIVE_LOG=0 to mute)' : 'off'}`);
+  console.log(
+    `  roads:   ${ROADS.length} prebuilt · ${ROADS_URL ? `refreshed from ${ROADS_URL}` : 'deployed copy only (DRIVE_ROADS_URL is unset)'}`,
+  );
+  if (ROADS_URL) {
+    startRoadRefresh();
+  }
 });
+
+/**
+ * Follow the published store in the background, twice a day.
+ *
+ * The deployed copy is the fallback; a refresh that fails keeps it, and the
+ * only thing an operator sees is a line when the store really changed. The
+ * first read is here rather than at import so the host starts at once and a
+ * slow branch cannot hold the port.
+ */
+function startRoadRefresh() {
+  const every = 12 * 60 * 60 * 1000;
+  const refresh = async () => {
+    const next = await refreshRoadStore({ url: ROADS_URL, base: ROADS });
+    if (next === ROADS) {
+      return;
+    }
+    ROADS = next;
+    console.log(
+      JSON.stringify({ event: 'roads-refreshed', time: new Date().toISOString(), rows: ROADS.length }),
+    );
+  };
+  void refresh();
+  const timer = setInterval(refresh, every);
+  timer.unref();
+}

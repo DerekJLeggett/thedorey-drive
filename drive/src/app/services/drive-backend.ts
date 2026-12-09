@@ -257,7 +257,18 @@ export class BrowserDriveBackend implements DriveBackend {
         return local;
       }
       const body = (await response.json()) as { roads?: unknown };
-      return JSON.stringify(Array.isArray(body.roads) ? body.roads : []);
+      const rows = Array.isArray(body.roads) ? body.roads : [];
+      // The HOST stamped these with its own clock, and freshness is decided by
+      // THIS browser's (`savedRoadFresh` refuses an age below zero). A server a
+      // few minutes ahead of the machine reading it turned a current street into
+      // "old" and sent the press back to Overpass — measured 2026-12-09 on the
+      // live page. A street the host vouches for is current as of this read.
+      const now = Date.now();
+      return JSON.stringify(
+        rows.map((row) =>
+          row && typeof row === 'object' ? { ...(row as object), atMs: now } : row,
+        ),
+      );
     } catch {
       // A prebuilt street is an optimisation, never a reason a page cannot open.
       return local;

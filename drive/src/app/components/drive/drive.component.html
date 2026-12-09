@@ -270,6 +270,11 @@
         }
       </div>
       <p class="drive-hint">{{ place() }} · nearest road within 400 m</p>
+      @if (!roamBusy() && roamReadyNote(); as ready) {
+        <!-- What the next press costs, before it is pressed: a saved street
+             answers at once, a corner nobody has read is a wait. -->
+        <p class="drive-hint" id="drive-roam-ready">{{ ready }}</p>
+      }
       @if (roamBusy() && roamWhy(); as why) {
         <!-- Why this press is spending a map request — or not. "Building
              route…" alone cannot tell a driver whether to wait or press again. -->

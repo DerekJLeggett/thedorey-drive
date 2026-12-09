@@ -7007,6 +7007,24 @@ export function roamPlanNote(plan: RoamPlan, savedAtMs: number | null): string {
 }
 
 /**
+ * What the next press will cost, written BEFORE it starts.
+ *
+ * The button says "Drive here" whether the street is on this box or a minute
+ * away on a public service, so a driver choosing a corner could not tell which
+ * press was a drive and which was a wait. The sentence is the plan the press
+ * will actually take, in one line — and it changes by itself once a quiet read
+ * (or a prebuilt street) lands in the store.
+ */
+export function pressTimeNote(savedAtMs: number | null, nowMs: number): string {
+  if (savedAtMs !== null && savedRoadFresh(savedAtMs, nowMs)) {
+    return 'A saved street answers this corner — the press starts at once.';
+  }
+  return savedAtMs === null
+    ? 'No saved street at this corner yet — OpenStreetMap can take a minute or two.'
+    : 'The saved street here is old, so the press re-reads it — this can take a minute or two.';
+}
+
+/**
  * Where the streets a roam found are kept, so the same corner still drives
  * when the map service is down.
  *

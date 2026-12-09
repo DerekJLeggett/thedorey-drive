@@ -78,6 +78,34 @@ export function loadRoadStore(file) {
 }
 
 /**
+ * A newer store from the published copy, or the one this host already has.
+ *
+ * The store is a snapshot of the map, so it ages; `DRIVE_ROADS_URL` is the
+ * branch a scheduled job refreshes, and this host picks it up without a
+ * redeploy. A timeout, a 404 or a junk body keeps the working store: a network
+ * that is down is not a reason to start asking Overpass again.
+ */
+export async function refreshRoadStore({ url, base = [], fetchImpl = fetch, timeoutMs = 10_000 } = {}) {
+  if (!url) {
+    return base;
+  }
+  try {
+    const response = await fetchImpl(url, {
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) {
+      return base;
+    }
+    const rows = parseRoadStore(await response.text());
+    // An empty answer is not a newer store; it is a branch with nothing in it.
+    return rows.length ? rows : base;
+  } catch {
+    return base;
+  }
+}
+
+/**
  * The prebuilt streets for one corner, ready to hand to the page.
  *
  * `nowMs` stamps the rows (see the module note), and the newest row for the
