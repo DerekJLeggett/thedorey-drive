@@ -244,8 +244,9 @@ curl -fsS http://127.0.0.1:$bind_port/config.js | grep -q '__THEDOREY_DRIVE_ROOM
 curl -fsS http://127.0.0.1:$bind_port/room/status | grep -q '"room":"free-for-all"'
 curl -fsS -o /dev/null http://127.0.0.1:$bind_port/
 curl -fsS -o /dev/null http://127.0.0.1:$bind_port/maplibre/maplibre-gl-worker.mjs
-# `//` is one path, so it is the page and not a refusal — the same shape the
-# page's CI asserts.
+# A leading double slash is one path, so it is the page and not a refusal —
+# the same shape the page's CI asserts. (No backticks here: this whole script
+# is one template literal.)
 test "$(curl --path-as-is -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$bind_port//)" = 200
 curl -fsS http://127.0.0.1:$bind_port//config.js | grep -q '__THEDOREY_DRIVE_ROOM__'
 test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$bind_port/nope.txt)" = 404
