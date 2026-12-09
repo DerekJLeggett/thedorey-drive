@@ -343,6 +343,26 @@ async function enterSoloDrive(page) {
   throw new Error(`the drive never started: ${JSON.stringify(state)}`);
 }
 
+/**
+ * The stage's box, read WITHOUT Playwright's actionability wait.
+ *
+ * The stage repaints every frame, so an action that waits for it to settle
+ * spends its timeout on a runner that has no GPU — measured: `boundingBox`
+ * gave up after 30 s with the car already drawn (2026-12-09).
+ */
+async function stageBox(page) {
+  const box = await page.evaluate(() => {
+    const element = document.querySelector('.drive-stage');
+    if (!element) return null;
+    const rect = element.getBoundingClientRect();
+    return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+  });
+  if (!box || !box.width || !box.height) {
+    throw new Error(`the drive stage has no box: ${JSON.stringify(box)}`);
+  }
+  return box;
+}
+
 let browser = null;
 try {
   await startHost();
@@ -379,9 +399,7 @@ try {
   await page.waitForTimeout(6000);
   // A page screenshot with a clip, not an element screenshot: the stage is
   // redrawn every frame, and Playwright waits for an element to stop moving.
-  const stage = page.locator('.drive-stage');
-  const box = await stage.boundingBox();
-  if (!box) throw new Error('the drive stage has no box');
+  const box = await stageBox(page);
   // 30 s is not enough for this frame on a runner with no GPU: the capture is
   // 2400x1600 and Playwright waits for the fonts before it starts. MEASURED —
   // the step died here with no PNG to upload (2026-12-09).
@@ -422,8 +440,7 @@ try {
     stored: localStorage.getItem('thedorey.drive.time'),
     pressed: document.querySelector('#drive-time-night')?.getAttribute('aria-pressed'),
   }));
-  const nightBox = await nightPage.locator('.drive-stage').boundingBox();
-  if (!nightBox) throw new Error('the drive stage has no box after dark');
+  const nightBox = await stageBox(nightPage);
   // A night street is heavier to raster than an empty one, and this runs on a
   // build runner with no GPU: give the capture room rather than flaking.
   const nightPng = await nightPage.screenshot({ type: 'png', clip: nightBox, timeout: 180_000 });
