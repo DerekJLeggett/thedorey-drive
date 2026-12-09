@@ -237,7 +237,12 @@ const server = createServer(async (request, response) => {
   let url;
   let pathname;
   try {
-    url = new URL(request.url ?? '/', `http://${request.headers.host ?? HOST}`);
+    // A LEADING `//` must be collapsed before the parser sees it: to `new URL`
+    // the target is protocol-relative, so `//` has no host and throws, while
+    // `//config.js` silently names host `config.js` and serves the page — a
+    // script answered with HTML, which is worse than the refusal it replaced.
+    const target = (request.url ?? '/').replace(/^\/{2,}/, '/');
+    url = new URL(target, `http://${request.headers.host ?? HOST}`);
     // Repeated slashes are one path: `//config.js` is a page request in HTTP's
     // grammar, and serving the page for it would be a script answered with HTML.
     pathname = decodeURIComponent(url.pathname).replace(/\/{2,}/g, '/');

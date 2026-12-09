@@ -274,6 +274,11 @@ try {
     waitUntil: 'domcontentloaded',
     timeout: 90_000,
   });
+  // The landing page OFFERS the street this box saved and never enters it (see
+  // `readLastCorner` in drive.component.ts), so the check makes the same press
+  // a person does. The corner is the saved road's own, so this is served from
+  // the store instead of asking the map service.
+  await page.click('#drive-start-solo-drive');
   // The 3D layer exists once the page has painted a frame; the inspection
   // camera jumps to the car on that same paint.
   await page.waitForSelector('.drive-stage[data-renderer]', { timeout: 60_000 });
@@ -310,6 +315,7 @@ try {
     [saved, { lat: 33.4482, lon: -112.074 }],
   );
   await nightPage.goto(`${base}/?models=1`, { waitUntil: 'domcontentloaded', timeout: 90_000 });
+  await nightPage.click('#drive-start-solo-drive');
   await nightPage.waitForSelector('.drive-stage[data-renderer]', { timeout: 60_000 });
   await nightPage.waitForFunction(
     () =>
