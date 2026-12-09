@@ -378,7 +378,10 @@ try {
   const stage = page.locator('.drive-stage');
   const box = await stage.boundingBox();
   if (!box) throw new Error('the drive stage has no box');
-  const png = await page.screenshot({ type: 'png', clip: box });
+  // 30 s is not enough for this frame on a runner with no GPU: the capture is
+  // 2400x1600 and Playwright waits for the fonts before it starts. MEASURED —
+  // the step died here with no PNG to upload (2026-12-09).
+  const png = await page.screenshot({ type: 'png', clip: box, timeout: 180_000 });
   await mkdir(dirname(out), { recursive: true });
   await writeFile(out, png);
   const metrics = await measure(browser, png);
@@ -418,7 +421,7 @@ try {
   if (!nightBox) throw new Error('the drive stage has no box after dark');
   // A night street is heavier to raster than an empty one, and this runs on a
   // build runner with no GPU: give the capture room rather than flaking.
-  const nightPng = await nightPage.screenshot({ type: 'png', clip: nightBox, timeout: 120_000 });
+  const nightPng = await nightPage.screenshot({ type: 'png', clip: nightBox, timeout: 180_000 });
   await nightPage.close();
   const nightOut = out.replace(/\.png$/i, '') + '-night.png';
   await writeFile(nightOut, nightPng);
