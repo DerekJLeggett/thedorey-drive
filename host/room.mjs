@@ -74,6 +74,7 @@
  *   steps is a client that can starve it.
  */
 import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 
 import { acceptWebSocket } from './websocket.mjs';
 
@@ -477,11 +478,9 @@ export const DEFAULT_BOSS = PHOENIX_ID;
  * page's own city list offers; anywhere else on earth keeps the fire bird
  * rather than going without a foe.
  */
-export const BOSS_STREETS = [
-  { boss: PHOENIX_ID, minLat: 33.2, maxLat: 33.9, minLon: -112.5, maxLon: -111.6 },
-  { boss: GODZILLA_ID, minLat: 35.5, maxLat: 35.85, minLon: 139.5, maxLon: 140.0 },
-  { boss: KONG_ID, minLat: 40.45, maxLat: 41.0, minLon: -74.35, maxLon: -73.6 },
-];
+export const BOSS_STREETS = JSON.parse(
+  readFileSync(new URL('./boss-streets.json', import.meta.url), 'utf8'),
+);
 
 /** The monster a street raises: the city's own, or the fire bird. */
 export function bossOfRoute(route) {
