@@ -112,6 +112,25 @@ async function startHost() {
 }
 
 /**
+ * A screenshot, retried once.
+ *
+ * This step has flaked on a GPU-less runner (2026-12-09): Playwright's 180 s
+ * capture timed out with the renderer momentarily wedged, while the same page
+ * passed locally and the very next attempt. A capture is this guard's
+ * MEASUREMENT, so a transient one must not be reported as a fragmented car —
+ * but a stall that repeats still fails, on the second try.
+ */
+async function capture(page, options) {
+  try {
+    return await page.screenshot(options);
+  } catch (error) {
+    const reason = String(error?.message ?? error).split('\n')[0];
+    console.log(`inspect-check: screenshot retry after ${reason}`);
+    return await page.screenshot(options);
+  }
+}
+
+/**
  * Measure the LIT WINDOWS in a night screenshot, in the browser that took it.
  *
  * The facade pattern is a paint property, so the hour can silently take the
@@ -407,7 +426,7 @@ try {
   // 30 s is not enough for this frame on a runner with no GPU: the capture is
   // 2400x1600 and Playwright waits for the fonts before it starts. MEASURED —
   // the step died here with no PNG to upload (2026-12-09).
-  const png = await page.screenshot({ type: 'png', clip: box, timeout: 180_000 });
+  const png = await capture(page, { type: 'png', clip: box, timeout: 180_000 });
   await mkdir(dirname(out), { recursive: true });
   await writeFile(out, png);
   const metrics = await measure(browser, png);
@@ -446,7 +465,7 @@ try {
   const nightBox = await stageBox(nightPage);
   // A night street is heavier to raster than an empty one, and this runs on a
   // build runner with no GPU: give the capture room rather than flaking.
-  const nightPng = await nightPage.screenshot({ type: 'png', clip: nightBox, timeout: 180_000 });
+  const nightPng = await capture(nightPage, { type: 'png', clip: nightBox, timeout: 180_000 });
   await nightPage.close();
   const nightOut = out.replace(/\.png$/i, '') + '-night.png';
   await writeFile(nightOut, nightPng);

@@ -20,22 +20,45 @@ import { aircraftModelMatrix, detailedMesh } from '../world-view/aircraft-model'
 import { isBossId } from './boss-model';
 
 /**
- * A ball is ONE sphere: an icosahedron subdivided once, in units of its own
+ * A ball is ONE sphere: an icosahedron subdivided twice, in units of its own
  * width.
  *
  * It used to be a cube, and at three pixels that is the same dot. It is not the
  * same dot at the size a ball is drawn now (14 px, so a shot can be followed by
- * eye — see `PAINTBALL_PIXELS`): a shaded cube turning in its own lob reads as a
+ * eye — see `PAINTBALL_PIXELS`): a cube turning in its own lob reads as a
  * tumbling block, and one face catching the light is a bright square in the
- * middle of a street. A sphere is 80 triangles and 240 unwelded vertices, which
- * is nothing beside the 3,184 the car costs, and it shades evenly from any
- * angle.
+ * middle of a street.
  *
- * Subdivided ONCE on purpose: a level-2 sphere is 320 triangles and 960 vertices
- * for a silhouette nobody can tell apart at fourteen pixels on screen.
+ * The second subdivision is what makes the shell paintable. At level 1 every
+ * triangle spans a third of the equator, so the tone bands below would be two
+ * broad faces rather than a ball's two shells. Level 2 is 320 triangles and 960
+ * vertices: still nothing beside the 3,184 the car costs, a smoother silhouette
+ * up close, and enough rings to carry a mould seam.
  */
 const BALL_RADIUS = 0.5;
-const BALL_SUBDIVISIONS = 1;
+const BALL_SUBDIVISIONS = 2;
+
+/**
+ * The ball's shell, tone by tone, as a fraction of the shooter's own paint.
+ *
+ * Paint is drawn UNLIT (see the paint block in `drive.component.ts`), because a
+ * lit ball was measured a third as bright as its splat and some hues came out
+ * khaki on a khaki road. An unlit ball has no shading of its own, though, and a
+ * single flat colour at fourteen pixels is a dot, not something flying: nothing
+ * on it says which way the sphere is facing. So the sphere carries its shading
+ * BAKED, as vertex colour: the crown keeps the paint at full strength, the
+ * underside and the mould seam round its middle are darker fractions of the
+ * same paint. It reads as a lit ball while every pixel of it still wears the
+ * shooter's exact hue, because the palette multiplies the ball's colour rather
+ * than replacing it.
+ */
+function shellTone(z: number): number {
+  if (z >= 0.86) return 1;
+  if (z >= 0.12) return 0.9;
+  if (z > -0.12) return 0.62;
+  if (z > -0.6) return 0.79;
+  return 0.66;
+}
 
 /** A unit vector, which is both a sphere's vertex and its own normal. */
 function normalize3(x: number, y: number, z: number): [number, number, number] {
@@ -120,6 +143,7 @@ function icosphere(radius: number, subdivisions: number): AircraftMesh {
   }
   const positions = new Float32Array(faces.length * 9);
   const normals = new Float32Array(faces.length * 9);
+  const colours = new Uint8Array(faces.length * 9);
   const indices = new Uint16Array(faces.length * 3);
   faces.forEach((face, faceIndex) => {
     face.forEach((vertex, corner) => {
@@ -131,10 +155,16 @@ function icosphere(radius: number, subdivisions: number): AircraftMesh {
       normals[slot] = x;
       normals[slot + 1] = y;
       normals[slot + 2] = z;
+      // The palette is the shell's baked shade, so it follows the ball's own
+      // up axis: same tone on all three channels, multiplied by the paint.
+      const tone = Math.round(255 * shellTone(z));
+      colours[slot] = tone;
+      colours[slot + 1] = tone;
+      colours[slot + 2] = tone;
       indices[faceIndex * 3 + corner] = faceIndex * 3 + corner;
     });
   });
-  return { positions, normals, indices };
+  return { positions, normals, colours, indices };
 }
 
 export function paintballMesh(): AircraftMesh {

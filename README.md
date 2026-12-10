@@ -377,6 +377,14 @@ than the current shadow. A solved ball carries the reach and lifetime its flight
 actually needs, so a long lead is not cut short by the car's 38 m budget. A car that never aims its turret keeps the old
 forward gun, which is what every page built before the turret sends.
 
+The ball itself is a drawn sphere, not a dot: 320 triangles with its shading
+baked into vertex colour — a crown at full strength, a darker underside and the
+mould seam round its middle — so it reads as a ball in the air while every pixel
+of it still wears the shooter's exact hue. It is drawn fourteen pixels wide with
+a near-white halo, and each ball carries a tail of its own last positions shrunk
+with age, so a shot stays followable for its whole flight instead of blinking
+out.
+
 The windshield cluster carries speed, heading, the barrel's bearing, the
 AUTO/MANUAL state and a scope: the contacts in the car's own frame, the lock
 ringed, the street's foe in its own colour, and the car as a nose-up wedge at

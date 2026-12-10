@@ -781,10 +781,16 @@ interface Vehicle3dState {
   dustShade: WebGLBuffer | null;
   dustIndices: WebGLBuffer;
   dustCount: number;
-  /** One box, drawn once per ball in flight and once per splat. */
+  /** One sphere, drawn once per ball in flight and once per splat. */
   ballPositions: WebGLBuffer;
   ballNormals: WebGLBuffer;
   ballShade: WebGLBuffer | null;
+  /**
+   * The ball's baked shell: a crown, an underside and the mould seam between
+   * them, as fractions of the shooter's paint (see `shellTone`). A splat drawn
+   * from the same mesh turns the palette off and is one flat colour.
+   */
+  ballColours: WebGLBuffer | null;
   ballIndices: WebGLBuffer;
   ballCount: number;
   /** One standing hydrant, drawn once per instance on this road. */
@@ -8571,6 +8577,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         ballPositions: upload(gl.ARRAY_BUFFER, ball.positions),
         ballNormals: upload(gl.ARRAY_BUFFER, ball.normals),
         ballShade: ball.shade ? upload(gl.ARRAY_BUFFER, ball.shade) : null,
+        ballColours: ball.colours ? upload(gl.ARRAY_BUFFER, ball.colours) : null,
         ballIndices: upload(gl.ELEMENT_ARRAY_BUFFER, ball.indices),
         ballCount: ball.indices.length,
         hydrantPositions: upload(gl.ARRAY_BUFFER, hydrant.positions),
@@ -8960,9 +8967,10 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
    *
    * The sedan is the only mesh on this layer with per-vertex colour: its glass
    * and tyres must keep their own shade under the player's paint. Everything
-   * else — the roof bar, the turret, a hydrant, a ball — has ONE colour, and
+   * else — the roof bar, the turret, a hydrant, a splat — has ONE colour, and
    * leaving the attribute bound to the car's buffer would tint it with the last
-   * car's palette.
+   * car's palette. The ball is the exception that proves the rule: its palette
+   * is its own shaded shell, bound for the shot and released for the splat.
    */
   /**
    * Upload one mesh's placement for the next draw call.
@@ -9626,6 +9634,9 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       gl.bindBuffer(gl.ARRAY_BUFFER, state.ballNormals);
       gl.vertexAttribPointer(state.aNormal, 3, gl.FLOAT, false, 0, 0);
       this.setVehicleShade(gl, state, state.ballShade);
+      // The ball's palette is its baked shell, multiplied by the shooter's
+      // paint: without it the sphere is a flat disc with no side to it.
+      this.bindVehiclePalette(gl, state, state.ballColours);
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, state.ballIndices);
       for (const shot of state.shots) {
         // Priced at the BALL's own position, not at the map's centre zoom: a
@@ -9705,6 +9716,9 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
         );
         gl.drawElements(gl.TRIANGLES, state.ballCount, gl.UNSIGNED_SHORT, 0);
       }
+      // A splat is a puddle, not a ball: same mesh, one flat colour, so the
+      // shell's seam does not make a car-sized mark look like a beach ball.
+      this.setVehicleVertexColor(gl, state, false);
       for (const spot of state.splats) {
         const paint = paintColorFor(spot.shooter);
         const spotAltitude = this.groundHeight(spot.lat, spot.lon) + SPLAT_HEIGHT_RATIO * length;
@@ -9762,6 +9776,7 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
       gl.deleteBuffer(state.turretIndices);
       gl.deleteBuffer(state.ballPositions);
       gl.deleteBuffer(state.ballNormals);
+      if (state.ballColours) gl.deleteBuffer(state.ballColours);
       gl.deleteBuffer(state.ballIndices);
       gl.deleteBuffer(state.hydrantPositions);
       gl.deleteBuffer(state.hydrantNormals);
