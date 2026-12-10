@@ -38,6 +38,7 @@ import {
   roomPreviewLine,
 } from '../../services/multiplayer.service';
 import type { RoomPreview } from '../../services/multiplayer.service';
+import { matchStandings } from '../../services/match-standings.util';
 import { PoseTrack } from '../../services/multiplayer-motion.util';
 import {
   OVERTURE_LEGACY_KEY,
@@ -1834,6 +1835,29 @@ export class DriveComponent implements AfterViewInit, OnDestroy {
    */
   readonly carLengthMetres = VEHICLE_LENGTH_M;
   readonly streetWidthMetres = CARRIAGEWAY.halfWidthM * 2;
+  /**
+   * The round's final standings, best first: the victory screen's table.
+   *
+   * The same rule as the room's winner — points, then laps, then seat order —
+   * so the top row cannot disagree with the name the room announced.
+   */
+  readonly standings = computed(() =>
+    matchStandings(this.roomPlayers(), this.multiplayer.playerId()),
+  );
+  /**
+   * The result to stand over the street between rounds, or null while one runs.
+   *
+   * A dropped connection keeps its last snapshot, so this is gated on the room
+   * being online: a stale result must not hang over a street this page is no
+   * longer in. The screen clears itself when the next round goes `live`.
+   */
+  readonly victoryRound = computed(() => {
+    if (this.multiplayer.status() !== 'online') {
+      return null;
+    }
+    const round = this.match();
+    return round && round.state !== 'live' ? round : null;
+  });
   /** Whoever has the most points, so the scoreboard can crown exactly one row. */
   readonly paintLeader = computed(() => {
     const players = this.roomPlayers();

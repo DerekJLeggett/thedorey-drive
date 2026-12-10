@@ -214,6 +214,12 @@ only while the room says `awaiting-map`. Every car is seated on the new grid and
 the scores start again at zero. `/room/status` carries the same `match` row, so
 the lobby can say "Round 3 · 2:14 left" before anyone joins.
 
+Between rounds the page holds a **victory screen** over the street: the round's
+final standings, best first, using the room's own rule — points, then laps, then
+seat order — so its top row is the winner the room named. It stands for the 20 s
+the winner holds the board and stays through `awaiting-map`, naming the street
+that is coming, then clears itself the moment the next round goes live.
+
 Points earned in a round reach a player's record **before** the board is cleared
 (`RoomHub.tick` flushes on the live → ended edge): five minutes is five minutes
 of somebody's evening, and a leaderboard that only counted the last round would

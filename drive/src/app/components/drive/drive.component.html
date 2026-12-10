@@ -647,6 +647,70 @@
               }
             </aside>
           }
+          <!-- The round is over: the final standings stand over the street
+               until the next round goes live. It is a result, never a control,
+               so it takes no pointer events and closes on its own. -->
+          @if (victoryRound(); as round) {
+            <aside
+              class="drive-victory"
+              aria-label="Round result and final standings"
+              [attr.data-victory-round]="round.round"
+              [attr.data-victory-state]="round.state"
+            >
+              <section class="drive-victory__card">
+                <p class="drive-victory__kicker">Round {{ round.round }} · final</p>
+                <h2>
+                  @if (round.winner) {
+                    🏆 {{ round.winner.name }} takes the round
+                  } @else {
+                    Round {{ round.round }} ended scoreless
+                  }
+                </h2>
+                <p class="drive-victory__lede">
+                  @if (round.winner) {
+                    {{ round.winner.score }} pts · final standings
+                  } @else {
+                    Final standings
+                  }
+                </p>
+                @if (standings().length) {
+                  <ol class="drive-victory__board">
+                    @for (row of standings(); track row.id) {
+                      <li
+                        [class.drive-victory__row--first]="row.rank === 1"
+                        [class.drive-victory__row--self]="row.self"
+                      >
+                        <span class="drive-victory__rank">{{ row.rank }}</span>
+                        <span class="drive-victory__name">
+                          {{ row.name }}
+                          @if (row.flying) {
+                            <span class="drive-victory__fly" title="Flying">✈</span>
+                          }
+                          @if (row.self) {
+                            <span class="drive-victory__you">you</span>
+                          }
+                        </span>
+                        <span class="drive-victory__points">
+                          {{ row.score }} pts
+                          @if (!row.flying) {
+                            · lap {{ row.lap }}
+                          }
+                        </span>
+                      </li>
+                    }
+                  </ol>
+                }
+                <p class="drive-victory__next">
+                  @if (round.state === 'awaiting-map') {
+                    The street is changing — {{ nextMapLine() }}
+                  } @else {
+                    The next round begins after the break — the street changes first.
+                  }
+                </p>
+              </section>
+            </aside>
+          }
+
           <div
             class="drive-cockpit drive-cockpit--street"
             aria-hidden="true"
